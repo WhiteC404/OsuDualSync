@@ -318,4 +318,28 @@ public partial class MainWindow : Window
     {
         SetLogPanelVisible(LogPanel.Visibility != Visibility.Visible);
     }
+
+    private async void PickStablePathBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "選擇 osu!stable 的 osu!.exe",
+            Filter = "osu!stable 執行檔 (osu!.exe)|osu!.exe|執行檔 (*.exe)|*.exe",
+            CheckFileExists = true,
+            InitialDirectory = Directory.Exists(_cfg.StableDir) ? _cfg.StableDir : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        };
+
+        if (dlg.ShowDialog(this) == true)
+        {
+            string? selectedDir = Path.GetDirectoryName(dlg.FileName);
+            if (!string.IsNullOrEmpty(selectedDir))
+            {
+                _cfg.StableDir = selectedDir;
+                _cfg.StableExe = dlg.FileName;
+                _cfg.Save(_configPath);
+                BindConfigToUi();
+                await RunAnalyzeAsync();
+            }
+        }
+    }
 }

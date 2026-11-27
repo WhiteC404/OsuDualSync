@@ -5,6 +5,8 @@
 ## [Unreleased]
 
 ### Added
+- 支援打包為**單一獨立自包含執行檔 `release/OsuDualSync.exe`**（內嵌 .NET 6 Desktop Runtime、WPF 與 Realm 原生 `realm-wrappers.dll`，免裝 .NET，適合直接發佈至 GitHub Releases），並同時相容 GUI 主介面、`--launch` 精簡進度視窗與 `--dry-run` / `--test-realm-write-copy` 終端機參數。
+- 移除 `SyncConfig.cs` 與 `Install-Shortcuts.ps1` 中寫死的本機路徑，改採 Windows `osu://` 登錄檔自動偵測 `osu!stable`、`storage.ini` 自動偵測 `osu!lazer` 與通用工作目錄解析；GUI 主介面新增「指定 Stable 路徑」按鈕。
 - 新增深色 WPF 圖形啟動器 `src/OsuDualSync.Gui`（發佈為 `publish/OsuDualSyncLauncher.exe`），全程無黑框終端機：
   - 主介面自動掃描差異、呈現四項同步指標卡片、提供即時設定與模式切換，以及可摺疊詳細預覽紀錄。
   - 支援 `--launch stable` / `--launch lazer` 精簡浮動進度卡片模式，同步完畢自動開啟遊戲並關閉視窗。

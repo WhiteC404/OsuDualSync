@@ -1,15 +1,27 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$launcherExe = Join-Path $root 'publish\OsuDualSyncLauncher.exe'
+$launcherExe = Join-Path $root 'release\OsuDualSync.exe'
 
 if (-not (Test-Path $launcherExe)) {
-    Write-Host "尚未找到 $launcherExe，正在先建置發佈檔..." -ForegroundColor Yellow
+    Write-Host "尚未找到 $launcherExe，正在先建置單一執行檔..." -ForegroundColor Yellow
     & (Join-Path $PSScriptRoot 'Build-Publish.ps1')
 }
 
-$stableExe = 'E:\osu!\osu!.exe'
+$stableExe = Join-Path $env:LOCALAPPDATA 'osu!\osu!.exe'
 $lazerExe = Join-Path $env:LOCALAPPDATA 'osulazer\current\osu!.exe'
-$configPath = Join-Path $root 'publish\config.json'
+
+# Auto-detect osu!stable from Windows protocol handler registry
+foreach ($regPath in @('HKCU:\Software\Classes\osu\shell\open\command', 'Registry::HKEY_CLASSES_ROOT\osu\shell\open\command')) {
+    if (Test-Path $regPath) {
+        $cmd = (Get-ItemProperty $regPath).'(default)'
+        if ($cmd -match '"([^"]+\.exe)"' -and $matches[1] -notmatch 'osulazer' -and (Test-Path $matches[1])) {
+            $stableExe = $matches[1]
+            break
+        }
+    }
+}
+
+$configPath = Join-Path (Split-Path -Parent $launcherExe) 'config.json'
 if (Test-Path $configPath) {
     try {
         $cfg = Get-Content $configPath -Raw | ConvertFrom-Json

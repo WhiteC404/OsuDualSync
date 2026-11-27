@@ -11,10 +11,14 @@
     <AssemblyName>OsuDualSyncLauncher</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\OsuDualSync\OsuDualSync.csproj" />
+    <ProjectReference Include="..\OsuDualSync\OsuDualSync.csproj"
+                      GlobalPropertiesToRemove="SelfContained;PublishSingleFile;RuntimeIdentifier" />
   </ItemGroup>
 
   <ItemGroup>

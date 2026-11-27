@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -12,15 +14,13 @@ public enum LazerToStableBeatmapMode
 
 public sealed class SyncConfig
 {
-    public string StableDir { get; set; } = @"E:\osu!";
-    public string StableExe { get; set; } = @"E:\osu!\osu!.exe";
-    public string LazerDataDir { get; set; } = @"E:\osu!lazer\osu-lazer";
-    public string LazerExe { get; set; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "osulazer", "current", "osu!.exe");
-    public string BackupDir { get; set; } = @"E:\osu!lazer\OsuDualSync_Backups";
-    public string StagingDir { get; set; } = @"E:\osu!lazer\OsuDualSync_Staging";
-    public string StateFile { get; set; } = @"E:\osu!lazer\OsuDualSync_state.json";
+    public string StableDir { get; set; } = string.Empty;
+    public string StableExe { get; set; } = string.Empty;
+    public string LazerDataDir { get; set; } = string.Empty;
+    public string LazerExe { get; set; } = string.Empty;
+    public string BackupDir { get; set; } = string.Empty;
+    public string StagingDir { get; set; } = string.Empty;
+    public string StateFile { get; set; } = string.Empty;
 
     public bool SyncBeatmapsLazerToStable { get; set; } = true;
     public LazerToStableBeatmapMode LazerToStableMode { get; set; } = LazerToStableBeatmapMode.Hardlink;
@@ -68,10 +68,28 @@ public sealed class SyncConfig
 
     public void RefreshDetectedPaths()
     {
-        // Auto-read %APPDATA%\osu\storage.ini if present so moving lazer again won't break config
-        var storageIni = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "osu", "storage.ini");
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+        // 1. Detect osu!stable directory & executable (only override if missing or invalid)
+        if (string.IsNullOrWhiteSpace(StableDir) || !IsValidStableDir(StableDir))
+        {
+            string? detectedStable = DetectStableDirectory(localAppData);
+            if (!string.IsNullOrEmpty(detectedStable))
+                StableDir = detectedStable;
+            else if (string.IsNullOrWhiteSpace(StableDir))
+                StableDir = Path.Combine(localAppData, "osu!");
+        }
+
+        if (string.IsNullOrWhiteSpace(StableExe) || !File.Exists(StableExe))
+        {
+            StableExe = Path.Combine(StableDir, "osu!.exe");
+        }
+
+        // 2. Auto-read %APPDATA%\osu\storage.ini if present so moving lazer won't break config
+        string defaultLazerDataDir = Path.Combine(appData, "osu");
+        string storageIni = Path.Combine(defaultLazerDataDir, "storage.ini");
+        bool detectedFromStorageIni = false;
         if (File.Exists(storageIni))
         {
             foreach (var rawLine in File.ReadAllLines(storageIni))
@@ -86,20 +104,161 @@ public sealed class SyncConfig
                         if (Directory.Exists(detected))
                         {
                             LazerDataDir = detected;
+                            detectedFromStorageIni = true;
                         }
                     }
                 }
             }
         }
 
-        if (!File.Exists(LazerExe))
+        if (!detectedFromStorageIni && (string.IsNullOrWhiteSpace(LazerDataDir) || !Directory.Exists(LazerDataDir)))
         {
-            var fallback = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "osulazer", "osu!.exe");
-            if (File.Exists(fallback))
-                LazerExe = fallback;
+            LazerDataDir = defaultLazerDataDir;
         }
+
+        // 3. Detect osu!lazer executable
+        if (string.IsNullOrWhiteSpace(LazerExe) || !File.Exists(LazerExe))
+        {
+            string currentExe = Path.Combine(localAppData, "osulazer", "current", "osu!.exe");
+            string rootExe = Path.Combine(localAppData, "osulazer", "osu!.exe");
+            if (File.Exists(currentExe))
+                LazerExe = currentExe;
+            else if (File.Exists(rootExe))
+                LazerExe = rootExe;
+            else if (string.IsNullOrWhiteSpace(LazerExe))
+                LazerExe = currentExe;
+        }
+
+        // 4. Resolve BackupDir / StagingDir / StateFile if empty
+        string workBase = ResolveDefaultWorkBase(LazerDataDir, appData, localAppData);
+        if (string.IsNullOrWhiteSpace(BackupDir))
+            BackupDir = Path.Combine(workBase, "OsuDualSync_Backups");
+        if (string.IsNullOrWhiteSpace(StagingDir))
+            StagingDir = Path.Combine(workBase, "OsuDualSync_Staging");
+        if (string.IsNullOrWhiteSpace(StateFile))
+            StateFile = Path.Combine(workBase, "OsuDualSync_state.json");
+    }
+
+    public static string ResolveDefaultWorkBase(string lazerDataDir, string appData, string localAppData)
+    {
+        // Keep staging/backups beside custom LazerDataDir (same volume) unless LazerDataDir lives in %APPDATA%\osu
+        if (!string.IsNullOrWhiteSpace(lazerDataDir))
+        {
+            string fullLazer = Path.GetFullPath(lazerDataDir).TrimEnd(Path.DirectorySeparatorChar);
+            string defaultRoaming = Path.GetFullPath(Path.Combine(appData, "osu")).TrimEnd(Path.DirectorySeparatorChar);
+            if (!fullLazer.Equals(defaultRoaming, StringComparison.OrdinalIgnoreCase))
+            {
+                string? parent = Path.GetDirectoryName(fullLazer);
+                if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
+                    return parent;
+            }
+        }
+
+        return Path.Combine(localAppData, "OsuDualSync");
+    }
+
+    private static bool IsValidStableDir(string dir)
+    {
+        return Directory.Exists(dir)
+               && (File.Exists(Path.Combine(dir, "osu!.db")) || File.Exists(Path.Combine(dir, "osu!.exe")));
+    }
+
+    private static string? DetectStableDirectory(string localAppData)
+    {
+        // Try Windows protocol handler registry keys first (works regardless of install drive/folder)
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var candidate in ReadStableExeFromRegistry())
+            {
+                var dir = Path.GetDirectoryName(candidate);
+                if (!string.IsNullOrWhiteSpace(dir) && IsValidStableDir(dir))
+                    return dir;
+            }
+        }
+
+        // Fallback to common default installation paths
+        string[] commonDirs =
+        {
+            Path.Combine(localAppData, "osu!"),
+            @"C:\osu!",
+            @"D:\osu!",
+            @"E:\osu!",
+        };
+
+        foreach (var dir in commonDirs)
+        {
+            if (IsValidStableDir(dir))
+                return dir;
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> ReadStableExeFromRegistry()
+    {
+        const uint HKEY_CLASSES_ROOT = 0x80000000;
+        const uint HKEY_CURRENT_USER = 0x80000001;
+
+        var rawCommands = new[]
+        {
+            TryReadRegString(HKEY_CURRENT_USER, @"Software\Classes\osu\shell\open\command", null),
+            TryReadRegString(HKEY_CLASSES_ROOT, @"osu\shell\open\command", null),
+        };
+
+        foreach (var raw in rawCommands)
+        {
+            string? exe = ExtractExePathFromCommand(raw);
+            if (!string.IsNullOrEmpty(exe)
+                && !exe.Contains("osulazer", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(exe))
+            {
+                yield return exe;
+            }
+        }
+    }
+
+    public static string? ExtractExePathFromCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return null;
+        string trimmed = command.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote > 1)
+                return trimmed[1..endQuote];
+        }
+
+        int exeIdx = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        if (exeIdx > 0)
+            return trimmed[..(exeIdx + 4)].Trim('"');
+
+        return null;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegGetValueW(
+        IntPtr hkey,
+        string? lpSubKey,
+        string? lpValue,
+        uint dwFlags,
+        out uint pdwType,
+        StringBuilder? pvData,
+        ref uint pcbData);
+
+    private static string? TryReadRegString(uint rootKey, string subKey, string? valueName)
+    {
+        const uint RRF_RT_REG_SZ = 0x00000002;
+        const uint RRF_RT_REG_EXPAND_SZ = 0x00000004;
+        uint flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        uint size = 0;
+
+        IntPtr hKey = unchecked((IntPtr)(int)rootKey);
+        int res = RegGetValueW(hKey, subKey, valueName, flags, out _, null, ref size);
+        if (res != 0 || size == 0) return null;
+
+        var sb = new StringBuilder((int)(size / 2) + 1);
+        res = RegGetValueW(hKey, subKey, valueName, flags, out _, sb, ref size);
+        return res == 0 ? sb.ToString() : null;
     }
 }
 

@@ -195,4 +195,12 @@ public sealed class SyncTests : IDisposable
         Assert.Single(zip.Entries);
         Assert.Equal("sub/map.osu", zip.Entries[0].FullName);
     }
+
+    [Fact]
+    public void SyncConfig_ExtractsStableExeFromRegistryCommand()
+    {
+        Assert.Equal(@"E:\osu!\osu!.exe", SyncConfig.ExtractExePathFromCommand("\"E:\\osu!\\osu!.exe\" \"%1\""));
+        Assert.Equal(@"C:\Games\osu!\osu!.exe", SyncConfig.ExtractExePathFromCommand(@"C:\Games\osu!\osu!.exe %1"));
+        Assert.Null(SyncConfig.ExtractExePathFromCommand(""));
+    }
 }

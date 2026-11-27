@@ -147,17 +147,21 @@
 
 ### 6.2 設定檔（`config.json`）
 
-首次啟動若檔案不存在會自動建立。`RefreshDetectedPaths()` 每次載入時都會檢查 `%APPDATA%\osu\storage.ini` 的 `FullPath`（若該目錄存在即自動更新 `LazerDataDir`），並在 `LazerExe` 不存在時嘗試回退至 `%LOCALAPPDATA%\osulazer\osu!.exe`。
+首次啟動若檔案不存在會自動建立。`RefreshDetectedPaths()` 會執行跨機器自動偵測：
+- `StableDir`：若尚未設定或無效，依序讀取 Windows 登錄檔（`HKCU\Software\Classes\osu\shell\open\command`、`HKCR\osu\shell\open\command`）並回退檢查 `%LOCALAPPDATA%\osu!` 等常見位置。
+- `LazerDataDir`：自動讀取 `%APPDATA%\osu\storage.ini` 的 `FullPath`（若該目錄存在即自動覆寫）；未設定時回退至 `%APPDATA%\osu`。
+- `LazerExe`：自動檢查 `%LOCALAPPDATA%\osulazer\current\osu!.exe` 與 `%LOCALAPPDATA%\osulazer\osu!.exe`。
+- `BackupDir` / `StagingDir` / `StateFile`：若自訂 `LazerDataDir` 不在 `%APPDATA%\osu`，預設放於其上層目錄（與 Lazer 同磁碟區）；否則放於 `%LOCALAPPDATA%\OsuDualSync\`。
 
 | 欄位 | 型別 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `StableDir` | `string` | `E:\osu!` | Stable 根目錄 |
-| `StableExe` | `string` | `E:\osu!\osu!.exe` | Stable 執行檔路徑 |
-| `LazerDataDir` | `string` | `E:\osu!lazer\osu-lazer` | Lazer 資料目錄（受 `storage.ini` 自動覆寫） |
+| `StableDir` | `string` | 自動偵測（回退 `%LOCALAPPDATA%\osu!`） | Stable 根目錄 |
+| `StableExe` | `string` | `<StableDir>\osu!.exe` | Stable 執行檔路徑 |
+| `LazerDataDir` | `string` | 自動偵測（`storage.ini` 或 `%APPDATA%\osu`） | Lazer 資料目錄（受 `storage.ini` 自動覆寫） |
 | `LazerExe` | `string` | `%LOCALAPPDATA%\osulazer\current\osu!.exe` | Lazer 執行檔路徑 |
-| `BackupDir` | `string` | `E:\osu!lazer\OsuDualSync_Backups` | 資料庫寫前備份目錄 |
-| `StagingDir` | `string` | `E:\osu!lazer\OsuDualSync_Staging` | `.osz` 打包暫存目錄 |
-| `StateFile` | `string` | `E:\osu!lazer\OsuDualSync_state.json` | 同步狀態紀錄檔路徑 |
+| `BackupDir` | `string` | `<WorkBase>\OsuDualSync_Backups` | 資料庫寫前備份目錄 |
+| `StagingDir` | `string` | `<WorkBase>\OsuDualSync_Staging` | `.osz` 打包暫存目錄 |
+| `StateFile` | `string` | `<WorkBase>\OsuDualSync_state.json` | 同步狀態紀錄檔路徑 |
 | `SyncBeatmapsLazerToStable` | `bool` | `true` | 啟用 Lazer → Stable 譜面同步 |
 | `LazerToStableMode` | `enum` (`Hardlink` \| `Osz`) | `Hardlink` | Lazer → Stable 譜面同步方式（同槽硬連結或 `.osz` 自動匯入） |
 | `SyncBeatmapsStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 譜面 `.osz` 匯入 |

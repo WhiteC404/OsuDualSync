@@ -48,7 +48,7 @@ OsuDualSync/
 4. **禁止直接寫入 `osu!.db` 與 `scores.db`**：
    - Stable 資料庫僅允許透過 `.tmp` + `File.Move(..., overwrite: true)` 原子方式寫入 `collection.db`，並透過硬連結／複製還原 `Songs/` 內的譜面檔案。
 5. **禁止提交使用者資料與本機產物**：
-   - 嚴禁將 `*.realm`、`*.realm.lock`、`*.realm.note`、`*.realm.management/`、`*.db`、`*.osz`、`*.osr`、`config.json`、`*_state.json`、`OsuDualSync_Backups/`、`OsuDualSync_Staging/`、`publish/` 提交進 Git。
+   - 嚴禁將 `*.realm`、`*.realm.lock`、`*.realm.note`、`*.realm.management/`、`*.db`、`*.osz`、`*.osr`、`config.json`、`*_state.json`、`OsuDualSync_Backups/`、`OsuDualSync_Staging/`、`publish/`、`release/` 提交進 Git。
 
 ## 關鍵技術約束
 

@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- 將解決方案目標框架自 `.NET 6`（`net6.0` / `net6.0-windows`）升級至長期支援版本 `.NET 10`（`net10.0` / `net10.0-windows`），並同步更新發佈與建置文件。
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

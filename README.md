@@ -17,7 +17,7 @@ A safe, zero-redundancy bidirectional sync launcher between **osu!stable** and *
 
 ### Option 1: Download Prebuilt Binary (Recommended)
 
-1. Ensure [.NET 6 Desktop Runtime (x64)](https://dotnet.microsoft.com/en-us/download/dotnet/6.0) is installed (Windows will prompt with a direct download link if missing).
+1. Ensure [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) is installed (Windows will prompt with a direct download link if missing).
 2. Download `OsuDualSync.exe` from [GitHub Releases](../../releases) and place it in any permanent folder (a `config.json` file will be created beside it).
 3. Double-click `OsuDualSync.exe` to open the dashboard and inspect detected paths and sync diffs.
 4. Click **Create Desktop Shortcuts** inside the UI to place native-icon shortcuts for `OsuDualSync`, `osu!stable`, and `osu!lazer` on your Desktop.
@@ -46,7 +46,7 @@ The single `OsuDualSync.exe` binary also supports command-line switches directly
 
 ## Build from Source
 
-Requirements: Windows 10/11 (x64) and [.NET 6 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/6.0).
+Requirements: Windows 10/11 (x64) and [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0).
 
 ```powershell
 # Run unit tests, clean publish/, and build release\OsuDualSync.exe (~5.2 MB)

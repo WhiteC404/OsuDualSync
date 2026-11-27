@@ -5,7 +5,7 @@
 ## 專案概覽
 
 - **用途**：Windows / NTFS 專用的 `osu!stable` ↔ `osu!lazer` 雙向同步啟動器，以不破壞遊戲資料庫與零空間冗餘（同槽 NTFS Hardlink）為核心設計。
-- **技術棧**：`.NET 6`（`net6.0`）、C#（`LangVersion=latest`、`Nullable=enable`）、`Realm` `20.1.0`、xUnit。
+- **技術棧**：`.NET 10`（`net10.0` / `net10.0-windows`）、C#（`LangVersion=latest`、`Nullable=enable`）、`Realm` `20.1.0`、xUnit。
 - **進階規格**：詳細同步演算法、二進位格式與設定欄位見 [docs/sync-spec.md](docs/sync-spec.md)。
 
 ## 目錄與檔案職責

@@ -20,7 +20,7 @@ public partial class QuickLaunchWindow : Window
         TargetSubText.Text = isLazer
             ? "OsuDualSync — 同步並自動匯入譜面、成績與收藏夾"
             : "OsuDualSync — 同步譜面與收藏夾";
-        AccentStrip.Fill = (Brush)FindResource(isLazer ? "LazerAccentGradient" : "StableAccentGradient");
+        AccentStrip.Background = (Brush)FindResource(isLazer ? "LazerAccentGradient" : "StableAccentGradient");
         SplashProgressBar.Foreground = (Brush)FindResource(isLazer ? "LazerAccentGradient" : "StableAccentGradient");
 
         Loaded += async (_, _) => await RunQuickSyncAndLaunchAsync();

@@ -16,7 +16,8 @@
 - 新增 `CHANGELOG.md` 維護版本異動紀錄。
 
 ### Fixed
-- 修正 WPF 無邊框啟動器頂部漸層線因 `CornerRadius` 大於高度造成的翹角變形，改採圓角 `OpacityMask` 裁切並使用明確視窗高度解決 `AllowsTransparency` + `SizeToContent` 底部圓角被截斷的問題。
+- 修正 WPF 啟動器高解析度／縮放模糊問題：將 `DropShadowEffect` 獨立至底層兄弟元素、移除整層 `OpacityMask` 點陣快取，並新增 `app.manifest` 啟用 `PerMonitorV2` DPI 感知與 ClearType Display 向量文字渲染。
+- 修正 WPF 無邊框啟動器頂部漸層線翹角變形與 `AllowsTransparency` + `SizeToContent` 底部圓角截斷問題。
 
 ## [0.1.0] - 2026-11-27
 

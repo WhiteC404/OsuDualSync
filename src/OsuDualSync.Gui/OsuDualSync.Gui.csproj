@@ -10,6 +10,7 @@
     <DisableFody>true</DisableFody>
     <AssemblyName>OsuDualSyncLauncher</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
   <ItemGroup>

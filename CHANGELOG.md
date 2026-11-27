@@ -15,6 +15,9 @@
 - 新增 [docs/sync-spec.md](docs/sync-spec.md)，完整記載同步演算法、去重規則、資料庫格式、CLI 與設定檔規格。
 - 新增 `CHANGELOG.md` 維護版本異動紀錄。
 
+### Fixed
+- 修正 WPF 無邊框啟動器頂部漸層線因 `CornerRadius` 大於高度造成的翹角變形，改採圓角 `OpacityMask` 裁切並使用明確視窗高度解決 `AllowsTransparency` + `SizeToContent` 底部圓角被截斷的問題。
+
 ## [0.1.0] - 2026-11-27
 
 ### Added

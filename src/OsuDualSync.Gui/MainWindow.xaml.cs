@@ -9,6 +9,9 @@ namespace OsuDualSync.Gui;
 
 public partial class MainWindow : Window
 {
+    private const double CollapsedWindowHeight = 512;
+    private const double ExpandedWindowHeight = 700;
+
     private readonly string _configPath;
     private SyncConfig _cfg;
     private SyncPlan? _lastPlan;
@@ -244,8 +247,7 @@ public partial class MainWindow : Window
             MainProgressBar.Value = 0;
 
             // Auto-expand log panel on error so the user immediately sees details
-            LogPanel.Visibility = Visibility.Visible;
-            ToggleLogBtn.Content = "▴ 收合詳細預覽 / 紀錄";
+            SetLogPanelVisible(true);
         }
         finally
         {
@@ -305,10 +307,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ToggleLogBtn_Click(object sender, RoutedEventArgs e)
+    private void SetLogPanelVisible(bool show)
     {
-        bool show = LogPanel.Visibility != Visibility.Visible;
         LogPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         ToggleLogBtn.Content = show ? "▴ 收合詳細預覽 / 紀錄" : "▾ 展開詳細預覽 / 紀錄";
+        Height = show ? ExpandedWindowHeight : CollapsedWindowHeight;
+    }
+
+    private void ToggleLogBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SetLogPanelVisible(LogPanel.Visibility != Visibility.Visible);
     }
 }

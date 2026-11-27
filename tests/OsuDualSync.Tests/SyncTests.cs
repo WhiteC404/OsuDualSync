@@ -1,0 +1,135 @@
+using System.Text;
+using OsuDualSync;
+using Xunit;
+
+namespace OsuDualSync.Tests;
+
+public sealed class SyncTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public SyncTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"OsuDualSync_Tests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempDir, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public void OsuString_RoundTrips_EmptyAsciiAndMultiByteUleb128()
+    {
+        string longUnicode = string.Concat(Enumerable.Repeat("測試收藏夾_日本語_★", 30));
+        string[] inputs = { "", "aim", "if fc", "叠", longUnicode };
+
+        using var ms = new MemoryStream();
+        using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+        {
+            foreach (var s in inputs)
+                StableDb.WriteOsuString(bw, s);
+        }
+
+        ms.Position = 0;
+        using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
+        foreach (var expected in inputs)
+        {
+            Assert.Equal(expected, StableDb.ReadOsuString(br));
+        }
+    }
+
+    [Fact]
+    public void CollectionDb_RoundTrips_UnicodeAndDeduplicatedHashes()
+    {
+        string dbPath = Path.Combine(_tempDir, "collection.db");
+        var original = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["叠"] = new(StringComparer.OrdinalIgnoreCase) { "ABCDEF0123456789", "abcdef0123456789", "1111222233334444" },
+            ["if fc"] = new(StringComparer.OrdinalIgnoreCase) { "9999aaaa8888bbbb" },
+            ["empty"] = new(StringComparer.OrdinalIgnoreCase),
+        };
+
+        StableDb.WriteCollectionDb(dbPath, 20250107, original);
+        var (version, loaded) = StableDb.ReadCollectionDb(dbPath);
+
+        Assert.Equal(20250107, version);
+        Assert.Equal(3, loaded.Count);
+        Assert.Equal(2, loaded["叠"].Count);
+        Assert.Contains("abcdef0123456789", loaded["叠"]);
+        Assert.Contains("1111222233334444", loaded["叠"]);
+        Assert.Single(loaded["if fc"]);
+        Assert.Empty(loaded["empty"]);
+    }
+
+    [Fact]
+    public void MergeCollections_ComputesUnionAndAccurateCounts()
+    {
+        var stable = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["aim"] = new(StringComparer.OrdinalIgnoreCase) { "aaa", "bbb" },
+            ["stableOnly"] = new(StringComparer.OrdinalIgnoreCase) { "ccc" },
+        };
+        var lazer = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["aim"] = new(StringComparer.OrdinalIgnoreCase) { "BBB", "ddd" },
+            ["lazerOnly"] = new(StringComparer.OrdinalIgnoreCase) { "eee", "fff" },
+        };
+
+        var res = SyncEngine.MergeCollections(stable, lazer, syncLazerToStable: true, syncStableToLazer: true);
+
+        Assert.Equal(3, res.Merged.Count);
+        Assert.Equal(3, res.Merged["aim"].Count);
+        Assert.Equal(1, res.AddedToStable);       // lazerOnly
+        Assert.Equal(3, res.HashesAddedToStable); // ddd + eee + fff
+        Assert.Equal(1, res.AddedToLazer);        // stableOnly
+        Assert.Equal(2, res.HashesAddedToLazer);  // aaa + ccc
+    }
+
+    [Fact]
+    public void BuildCliBatches_RespectsMaxCountAndMaxChars()
+    {
+        var files = Enumerable.Range(0, 10).Select(i => $@"E:\osu!lazer\OsuDualSync_Staging\map_{i:D2}.osz").ToList();
+
+        var byCount = SyncEngine.BuildCliBatches(files, maxCount: 4, maxChars: 16000);
+        Assert.Equal(3, byCount.Count);
+        Assert.Equal(4, byCount[0].Count);
+        Assert.Equal(4, byCount[1].Count);
+        Assert.Equal(2, byCount[2].Count);
+
+        var byChars = SyncEngine.BuildCliBatches(files, maxCount: 40, maxChars: 110);
+        Assert.True(byChars.Count >= 4);
+        Assert.All(byChars, b => Assert.True(b.Sum(f => f.Length + 3) <= 110 || b.Count == 1));
+    }
+
+    [Fact]
+    public void HardlinkHelper_CreatesTrueHardlinkOnSameVolume()
+    {
+        string src = Path.Combine(_tempDir, "source.osu");
+        string dst = Path.Combine(_tempDir, "sub", "linked.osu");
+        File.WriteAllText(src, "osu file format v14");
+
+        bool linked = HardlinkHelper.LinkOrCopy(src, dst);
+
+        Assert.True(linked);
+        Assert.True(File.Exists(dst));
+
+        // Modifying source must be visible through hardlink (same underlying inode/MFT record)
+        File.AppendAllText(src, "\n[Metadata]");
+        Assert.Equal(File.ReadAllText(src), File.ReadAllText(dst));
+    }
+
+    [Fact]
+    public void SanitizeFileName_RemovesInvalidCharsAndTrailingDots()
+    {
+        string result = HardlinkHelper.SanitizeFileName("12345 Artist: <Test> / Song? ...");
+        Assert.DoesNotContain('<', result);
+        Assert.DoesNotContain('>', result);
+        Assert.DoesNotContain(':', result);
+        Assert.DoesNotContain('/', result);
+        Assert.DoesNotContain('?', result);
+        Assert.False(result.EndsWith('.'));
+        Assert.Equal("untitled", HardlinkHelper.SanitizeFileName("   ...   "));
+    }
+}

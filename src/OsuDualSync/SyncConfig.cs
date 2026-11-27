@@ -3,6 +3,13 @@ using System.Text.Json.Serialization;
 
 namespace OsuDualSync;
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum LazerToStableBeatmapMode
+{
+    Hardlink,
+    Osz
+}
+
 public sealed class SyncConfig
 {
     public string StableDir { get; set; } = @"E:\osu!";
@@ -16,6 +23,7 @@ public sealed class SyncConfig
     public string StateFile { get; set; } = @"E:\osu!lazer\OsuDualSync_state.json";
 
     public bool SyncBeatmapsLazerToStable { get; set; } = true;
+    public LazerToStableBeatmapMode LazerToStableMode { get; set; } = LazerToStableBeatmapMode.Hardlink;
     public bool SyncBeatmapsStableToLazer { get; set; } = true;
     public bool SyncScoresStableToLazer { get; set; } = true;
     public bool OnlySyncScoresInScoresDb { get; set; } = true;
@@ -44,11 +52,18 @@ public sealed class SyncConfig
 
         var fresh = new SyncConfig();
         fresh.RefreshDetectedPaths();
+        fresh.Save(configPath);
+        return fresh;
+    }
+
+    public void Save(string configPath)
+    {
         var dir = Path.GetDirectoryName(configPath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        File.WriteAllText(configPath, JsonSerializer.Serialize(fresh, JsonOpts));
-        return fresh;
+        var tmp = configPath + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOpts));
+        File.Move(tmp, configPath, overwrite: true);
     }
 
     public void RefreshDetectedPaths()

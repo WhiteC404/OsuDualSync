@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using OsuDualSync;
 using Xunit;
@@ -131,5 +132,67 @@ public sealed class SyncTests : IDisposable
         Assert.DoesNotContain('?', result);
         Assert.False(result.EndsWith('.'));
         Assert.Equal("untitled", HardlinkHelper.SanitizeFileName("   ...   "));
+    }
+
+    [Fact]
+    public void SyncConfig_PersistsLazerToStableModeEnumAsString()
+    {
+        string cfgPath = Path.Combine(_tempDir, "config.json");
+        var cfg = new SyncConfig
+        {
+            LazerToStableMode = LazerToStableBeatmapMode.Osz,
+            SyncScoresStableToLazer = false,
+        };
+        cfg.Save(cfgPath);
+
+        string rawJson = File.ReadAllText(cfgPath);
+        Assert.Contains("\"Osz\"", rawJson);
+
+        var loaded = SyncConfig.LoadOrCreate(cfgPath);
+        Assert.Equal(LazerToStableBeatmapMode.Osz, loaded.LazerToStableMode);
+        Assert.False(loaded.SyncScoresStableToLazer);
+    }
+
+    [Fact]
+    public void ExportLazerSetAsOsz_CreatesValidArchiveAndBlocksPathTraversal()
+    {
+        string lazerDir = Path.Combine(_tempDir, "lazer");
+        string songsDir = Path.Combine(_tempDir, "Songs");
+
+        string hash1 = "aa11223344556677889900aabbccddeeff00112233445566778899aabbccddee";
+        string hash2 = "bb11223344556677889900aabbccddeeff00112233445566778899aabbccddee";
+        string src1 = LazerDb.GetHashedFilePath(lazerDir, hash1);
+        string src2 = LazerDb.GetHashedFilePath(lazerDir, hash2);
+        Directory.CreateDirectory(Path.GetDirectoryName(src1)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(src2)!);
+        File.WriteAllText(src1, "osu file format v14");
+        File.WriteAllText(src2, "evil content");
+
+        var set = new LazerBeatmapSetInfo(
+            Guid.NewGuid(),
+            123456,
+            "Artist",
+            "Title",
+            false,
+            new List<string> { "deadbeef" },
+            new List<LazerFileEntry>
+            {
+                new("sub/map.osu", hash1),
+                new("../../escape.txt", hash2),
+                new("missing.mp3", "cc00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            });
+
+        var (oszName, added, missing) = SyncEngine.ExportLazerSetAsOsz(set, lazerDir, songsDir);
+
+        Assert.Equal("123456 Artist - Title.osz", oszName);
+        Assert.Equal(1, added);
+        Assert.Equal(1, missing);
+
+        string oszFullPath = Path.Combine(songsDir, oszName);
+        Assert.True(File.Exists(oszFullPath));
+
+        using var zip = ZipFile.OpenRead(oszFullPath);
+        Assert.Single(zip.Entries);
+        Assert.Equal("sub/map.osu", zip.Entries[0].FullName);
     }
 }

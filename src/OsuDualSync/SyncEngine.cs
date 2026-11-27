@@ -19,13 +19,39 @@ public sealed class SyncPlan
     public int CollectionsAddedToLazer { get; set; }
     public int CollectionHashesAddedToLazer { get; set; }
     public List<string> CollectionDiffNotes { get; } = new();
+
+    public int StableBeatmapDiffCount { get; set; }
+    public int LazerBeatmapSetCount { get; set; }
+    public int LazerBeatmapDiffCount { get; set; }
+    public int LazerScoreCount { get; set; }
+    public int LazerCollectionCount { get; set; }
+    public string StablePlayerName { get; set; } = string.Empty;
+
+    public bool HasAnyChanges =>
+        LazerSetsToHardlinkToStable.Count > 0 ||
+        StableFoldersToPackForLazer.Count > 0 ||
+        StableReplaysToImportToLazer.Count > 0 ||
+        CollectionsAddedToStable > 0 ||
+        CollectionHashesAddedToStable > 0 ||
+        CollectionsAddedToLazer > 0 ||
+        CollectionHashesAddedToLazer > 0;
 }
 
 public sealed class SyncEngine
 {
     private readonly SyncConfig _cfg;
+    private readonly Action<string> _log;
+    private readonly Action<string, double?>? _progress;
 
-    public SyncEngine(SyncConfig cfg) => _cfg = cfg;
+    public SyncEngine(SyncConfig cfg, Action<string>? log = null, Action<string, double?>? progress = null)
+    {
+        _cfg = cfg;
+        _log = log ?? Console.WriteLine;
+        _progress = progress;
+    }
+
+    private void Log(string message) => _log(message);
+    private void ReportProgress(string status, double? ratio = null) => _progress?.Invoke(status, ratio);
 
     public static bool IsOsuRunning()
     {
@@ -58,19 +84,28 @@ public sealed class SyncEngine
         if (!File.Exists(realmPath))
             throw new FileNotFoundException($"找不到 lazer 資料庫：{realmPath}");
 
-        Console.WriteLine("[讀取] Stable osu!.db ...");
+        ReportProgress("正在讀取 Stable 資料庫...", 0.15);
+        Log("[讀取] Stable osu!.db ...");
         var (osuDbVer, stablePlayer, stableMaps) = StableDb.ReadOsuDb(osuDbPath);
-        Console.WriteLine($"       osu!.db 版本 {osuDbVer}（玩家：{stablePlayer}），共 {stableMaps.Count} 個難度。");
+        plan.StableBeatmapDiffCount = stableMaps.Count;
+        plan.StablePlayerName = stablePlayer;
+        Log($"       osu!.db 版本 {osuDbVer}（玩家：{stablePlayer}），共 {stableMaps.Count} 個難度。");
 
-        Console.WriteLine("[讀取] Lazer client.realm (唯讀) ...");
+        ReportProgress("正在讀取 Lazer 資料庫...", 0.40);
+        Log("[讀取] Lazer client.realm (唯讀) ...");
         var lazer = LazerDb.ReadSnapshot(realmPath);
-        Console.WriteLine($"       Lazer 共 {lazer.BeatmapSets.Count} 套譜面（{lazer.AllBeatmapMd5.Count} 個難度）、{lazer.Scores.Count} 筆成績、{lazer.Collections.Count} 個收藏夾。");
+        plan.LazerBeatmapSetCount = lazer.BeatmapSets.Count;
+        plan.LazerBeatmapDiffCount = lazer.AllBeatmapMd5.Count;
+        plan.LazerScoreCount = lazer.Scores.Count;
+        plan.LazerCollectionCount = lazer.Collections.Count;
+        Log($"       Lazer 共 {lazer.BeatmapSets.Count} 套譜面（{lazer.AllBeatmapMd5.Count} 個難度）、{lazer.Scores.Count} 筆成績、{lazer.Collections.Count} 個收藏夾。");
 
         var stableMd5Set = new HashSet<string>(
             stableMaps.Where(m => !string.IsNullOrEmpty(m.Md5Hash)).Select(m => m.Md5Hash),
             StringComparer.OrdinalIgnoreCase);
 
-        // 1. Lazer -> Stable beatmaps (Hardlink)
+        ReportProgress("正在比對譜面差異...", 0.60);
+        // 1. Lazer -> Stable beatmaps (Hardlink or .osz)
         if (_cfg.SyncBeatmapsLazerToStable)
         {
             foreach (var set in lazer.BeatmapSets)
@@ -82,10 +117,13 @@ public sealed class SyncEngine
                 if (set.BeatmapMd5Hashes.Any(h => stableMd5Set.Contains(h)))
                     continue;
 
-                // Also check if we previously hardlinked it and the folder still exists (waiting for F5 in stable)
-                if (state.LazerSetToStableFolder.TryGetValue(set.Id.ToString(), out var prevFolder)
-                    && Directory.Exists(Path.Combine(songsDir, prevFolder)))
-                    continue;
+                // Also check if we previously synced it (folder for Hardlink or .osz file for Osz mode) and it still exists
+                if (state.LazerSetToStableFolder.TryGetValue(set.Id.ToString(), out var prevEntry))
+                {
+                    string prevPath = Path.Combine(songsDir, prevEntry);
+                    if (Directory.Exists(prevPath) || File.Exists(prevPath))
+                        continue;
+                }
 
                 plan.LazerSetsToHardlinkToStable.Add(set);
             }
@@ -117,13 +155,14 @@ public sealed class SyncEngine
         // 3. Stable -> Lazer scores (.osr in Data\r, optionally filtered by scores.db)
         if (_cfg.SyncScoresStableToLazer)
         {
+            ReportProgress("正在掃描本機重播與成績...", 0.78);
             HashSet<string>? scoreDbReplayMd5 = null;
             HashSet<(string BeatmapMd5, long Ticks)>? scoreDbMapTicks = null;
 
             if (_cfg.OnlySyncScoresInScoresDb && File.Exists(scoresDbPath))
             {
                 var (scoreVer, scoreEntries) = StableDb.ReadScoresDb(scoresDbPath);
-                Console.WriteLine($"[讀取] Stable scores.db (版本 {scoreVer})，共 {scoreEntries.Count} 筆本機成績紀錄。");
+                Log($"[讀取] Stable scores.db (版本 {scoreVer})，共 {scoreEntries.Count} 筆本機成績紀錄。");
                 scoreDbReplayMd5 = new HashSet<string>(
                     scoreEntries.Where(s => !string.IsNullOrEmpty(s.ReplayMd5)).Select(s => s.ReplayMd5),
                     StringComparer.OrdinalIgnoreCase);
@@ -131,9 +170,9 @@ public sealed class SyncEngine
                     scoreEntries.Select(s => (s.BeatmapMd5.ToLowerInvariant(), s.TimestampTicks)));
             }
 
-            Console.WriteLine("[讀取] Stable Data\\r 重播檔 ...");
+            Log("[讀取] Stable Data\\r 重播檔 ...");
             var stableReplays = StableDb.ScanReplays(dataRDir);
-            Console.WriteLine($"       掃描到 {stableReplays.Count} 個有效 .osr 重播檔。");
+            Log($"       掃描到 {stableReplays.Count} 個有效 .osr 重播檔。");
 
             var lazerFileHashes = new HashSet<string>(
                 lazer.Scores.SelectMany(s => s.FileHashes), StringComparer.OrdinalIgnoreCase);
@@ -203,6 +242,7 @@ public sealed class SyncEngine
         // 4. Bidirectional Collections union
         if (_cfg.SyncCollectionsLazerToStable || _cfg.SyncCollectionsStableToLazer)
         {
+            ReportProgress("正在比對雙邊收藏夾...", 0.92);
             var (colVer, stableCols) = StableDb.ReadCollectionDb(collectionDbPath);
             plan.StableCollectionVersion = colVer;
 
@@ -233,6 +273,7 @@ public sealed class SyncEngine
             }
         }
 
+        ReportProgress("掃描完成", 1.0);
         return plan;
     }
 
@@ -283,9 +324,13 @@ public sealed class SyncEngine
 
     public void PrintPlanSummary(SyncPlan plan)
     {
-        Console.WriteLine("\n================ 同步差異摘要 ================");
-        Console.WriteLine($"  1. 譜面 Lazer  -> Stable (NTFS 硬連結) : {plan.LazerSetsToHardlinkToStable.Count} 套");
-        Console.WriteLine($"  2. 譜面 Stable -> Lazer  (.osz 匯入)   : {plan.StableFoldersToPackForLazer.Count} 套");
+        string modeLabel = _cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz
+            ? ".osz 自動匯入"
+            : "NTFS 硬連結";
+
+        Log("\n================ 同步差異摘要 ================");
+        Log($"  1. 譜面 Lazer  -> Stable ({modeLabel}) : {plan.LazerSetsToHardlinkToStable.Count} 套");
+        Log($"  2. 譜面 Stable -> Lazer  (.osz 匯入)   : {plan.StableFoldersToPackForLazer.Count} 套");
 
         var replayNotes = new List<string>();
         if (plan.SkippedReplaysAlreadyInLazer > 0)
@@ -295,11 +340,11 @@ public sealed class SyncEngine
         if (plan.SkippedReplaysNotInScoresDb > 0)
             replayNotes.Add($"已過濾 {plan.SkippedReplaysNotInScoresDb} 個非 scores.db 本機成績的重播檔");
 
-        Console.WriteLine($"  3. 成績 Stable -> Lazer  (.osr 匯入)   : {plan.StableReplaysToImportToLazer.Count} 筆" +
-                          (replayNotes.Count > 0 ? $"（{string.Join("；", replayNotes)}）" : ""));
-        Console.WriteLine($"  4. 收藏夾 Lazer  -> Stable             : +{plan.CollectionsAddedToStable} 個資料夾, +{plan.CollectionHashesAddedToStable} 首");
-        Console.WriteLine($"  5. 收藏夾 Stable -> Lazer              : +{plan.CollectionsAddedToLazer} 個資料夾, +{plan.CollectionHashesAddedToLazer} 首");
-        Console.WriteLine("==============================================\n");
+        Log($"  3. 成績 Stable -> Lazer  (.osr 匯入)   : {plan.StableReplaysToImportToLazer.Count} 筆" +
+            (replayNotes.Count > 0 ? $"（{string.Join("；", replayNotes)}）" : ""));
+        Log($"  4. 收藏夾 Lazer  -> Stable             : +{plan.CollectionsAddedToStable} 個資料夾, +{plan.CollectionHashesAddedToStable} 首");
+        Log($"  5. 收藏夾 Stable -> Lazer              : +{plan.CollectionsAddedToLazer} 個資料夾, +{plan.CollectionHashesAddedToLazer} 首");
+        Log("==============================================\n");
     }
 
     public List<string> Execute(SyncPlan plan, SyncState state, bool dryRun, bool stageForLazer = true)
@@ -308,30 +353,30 @@ public sealed class SyncEngine
 
         if (dryRun)
         {
-            Console.WriteLine("[乾跑模式 Dry-Run] 不會修改任何檔案或資料庫。");
+            Log("[乾跑模式 Dry-Run] 不會修改任何檔案或資料庫。");
             if (plan.LazerSetsToHardlinkToStable.Count > 0)
             {
-                Console.WriteLine("\n  [預覽] Lazer -> Stable 前 10 套譜面：");
+                Log("\n  [預覽] Lazer -> Stable 前 10 套譜面：");
                 foreach (var s in plan.LazerSetsToHardlinkToStable.Take(10))
-                    Console.WriteLine($"    - [{s.OnlineId}] {s.Artist} - {s.Title} ({s.Files.Count} 檔)");
+                    Log($"    - [{s.OnlineId}] {s.Artist} - {s.Title} ({s.Files.Count} 檔)");
             }
             if (plan.StableFoldersToPackForLazer.Count > 0)
             {
-                Console.WriteLine("\n  [預覽] Stable -> Lazer 前 10 套譜面：");
+                Log("\n  [預覽] Stable -> Lazer 前 10 套譜面：");
                 foreach (var f in plan.StableFoldersToPackForLazer.Take(10))
-                    Console.WriteLine($"    - {f.FolderName} ({f.DiffCount} 個難度)");
+                    Log($"    - {f.FolderName} ({f.DiffCount} 個難度)");
             }
             if (plan.StableReplaysToImportToLazer.Count > 0)
             {
-                Console.WriteLine("\n  [預覽] Stable -> Lazer 前 10 筆重播：");
+                Log("\n  [預覽] Stable -> Lazer 前 10 筆重播：");
                 foreach (var r in plan.StableReplaysToImportToLazer.Take(10))
-                    Console.WriteLine($"    - {Path.GetFileName(r.FilePath)} [{r.PlayerName}] (Score={r.TotalScore}, Combo={r.MaxCombo}, Date={r.TimestampUtc:yyyy-MM-dd})");
+                    Log($"    - {Path.GetFileName(r.FilePath)} [{r.PlayerName}] (Score={r.TotalScore}, Combo={r.MaxCombo}, Date={r.TimestampUtc:yyyy-MM-dd})");
             }
             if (plan.CollectionDiffNotes.Count > 0)
             {
-                Console.WriteLine("\n  [預覽] 收藏夾合併明細：");
+                Log("\n  [預覽] 收藏夾合併明細：");
                 foreach (var note in plan.CollectionDiffNotes)
-                    Console.WriteLine($"    - {note}");
+                    Log($"    - {note}");
             }
             return lazerImportQueue;
         }
@@ -345,53 +390,85 @@ public sealed class SyncEngine
 
         if (willWriteStableCol || willWriteLazerCol)
         {
+            ReportProgress("正在備份資料庫...", 0.10);
             CreateDatabaseBackup(willWriteStableCol, willWriteLazerCol);
         }
 
-        // 1. Lazer -> Stable Hardlinks
+        // 1. Lazer -> Stable beatmaps (Hardlink or .osz)
         if (plan.LazerSetsToHardlinkToStable.Count > 0)
         {
             string songsDir = Path.Combine(_cfg.StableDir, "Songs");
-            int hardlinkedFiles = 0, copiedFiles = 0, missingFiles = 0;
+            Directory.CreateDirectory(songsDir);
 
-            Console.WriteLine($"[執行] 正在透過 NTFS 硬連結同步 {plan.LazerSetsToHardlinkToStable.Count} 套譜面到 Stable ...");
-            foreach (var set in plan.LazerSetsToHardlinkToStable)
+            if (_cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz)
             {
-                string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
-                string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}");
-                string targetDir = Path.Combine(songsDir, baseName);
-                int suffix = 1;
-                while (Directory.Exists(targetDir))
-                {
-                    targetDir = Path.Combine(songsDir, $"{baseName} ({suffix++})");
-                }
-                Directory.CreateDirectory(targetDir);
+                int exportedSets = 0, addedFiles = 0, missingFiles = 0;
+                int total = plan.LazerSetsToHardlinkToStable.Count;
+                Log($"[執行] 正在匯出 {total} 套譜面為 .osz 至 Stable Songs 目錄 ...");
 
-                string fullTargetRoot = Path.GetFullPath(targetDir) + Path.DirectorySeparatorChar;
-                foreach (var f in set.Files)
+                for (int i = 0; i < total; i++)
                 {
-                    string src = LazerDb.GetHashedFilePath(_cfg.LazerDataDir, f.FileHash);
-                    if (!File.Exists(src))
+                    var set = plan.LazerSetsToHardlinkToStable[i];
+                    ReportProgress($"正在匯出 Stable .osz ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
+
+                    var (oszName, added, missing) = ExportLazerSetAsOsz(set, _cfg.LazerDataDir, songsDir);
+                    exportedSets++;
+                    addedFiles += added;
+                    missingFiles += missing;
+                    state.LazerSetToStableFolder[set.Id.ToString()] = oszName;
+                }
+
+                Log($"       完成！匯出 {exportedSets} 個 .osz（共 {addedFiles} 檔" +
+                    (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
+                    "）。開啟 Stable 時將自動解壓匯入（免按 F5）。");
+            }
+            else
+            {
+                int hardlinkedFiles = 0, copiedFiles = 0, missingFiles = 0;
+                int total = plan.LazerSetsToHardlinkToStable.Count;
+
+                Log($"[執行] 正在透過 NTFS 硬連結同步 {total} 套譜面到 Stable ...");
+                for (int i = 0; i < total; i++)
+                {
+                    var set = plan.LazerSetsToHardlinkToStable[i];
+                    ReportProgress($"正在建立硬連結 ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
+
+                    string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
+                    string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}");
+                    string targetDir = Path.Combine(songsDir, baseName);
+                    int suffix = 1;
+                    while (Directory.Exists(targetDir))
                     {
-                        missingFiles++;
-                        continue;
+                        targetDir = Path.Combine(songsDir, $"{baseName} ({suffix++})");
+                    }
+                    Directory.CreateDirectory(targetDir);
+
+                    string fullTargetRoot = Path.GetFullPath(targetDir) + Path.DirectorySeparatorChar;
+                    foreach (var f in set.Files)
+                    {
+                        string src = LazerDb.GetHashedFilePath(_cfg.LazerDataDir, f.FileHash);
+                        if (!File.Exists(src))
+                        {
+                            missingFiles++;
+                            continue;
+                        }
+
+                        string relativePath = f.Filename.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+                        string dest = Path.GetFullPath(Path.Combine(targetDir, relativePath));
+                        if (!dest.StartsWith(fullTargetRoot, StringComparison.OrdinalIgnoreCase))
+                            continue; // path traversal guard
+
+                        if (HardlinkHelper.LinkOrCopy(src, dest)) hardlinkedFiles++;
+                        else copiedFiles++;
                     }
 
-                    string relativePath = f.Filename.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-                    string dest = Path.GetFullPath(Path.Combine(targetDir, relativePath));
-                    if (!dest.StartsWith(fullTargetRoot, StringComparison.OrdinalIgnoreCase))
-                        continue; // path traversal guard
-
-                    if (HardlinkHelper.LinkOrCopy(src, dest)) hardlinkedFiles++;
-                    else copiedFiles++;
+                    state.LazerSetToStableFolder[set.Id.ToString()] = Path.GetFileName(targetDir);
                 }
 
-                state.LazerSetToStableFolder[set.Id.ToString()] = Path.GetFileName(targetDir);
+                Log($"       完成！硬連結 {hardlinkedFiles} 檔，備援複製 {copiedFiles} 檔" +
+                    (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
+                    "。（開啟 Stable 後若新圖未顯示，請按 F5 重新整理）");
             }
-
-            Console.WriteLine($"       完成！硬連結 {hardlinkedFiles} 檔，備援複製 {copiedFiles} 檔" +
-                              (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
-                              "。（開啟 Stable 後若新圖未顯示，請按 F5 重新整理）");
         }
 
         // 2 & 3. Stable -> Lazer (.osz staging & .osr queue)
@@ -401,10 +478,14 @@ public sealed class SyncEngine
             if (plan.StableFoldersToPackForLazer.Count > 0)
             {
                 Directory.CreateDirectory(_cfg.StagingDir);
-                Console.WriteLine($"[執行] 正在打包 {plan.StableFoldersToPackForLazer.Count} 套 Stable 譜面為 .osz 供 Lazer 匯入 ...");
+                int total = plan.StableFoldersToPackForLazer.Count;
+                Log($"[執行] 正在打包 {total} 套 Stable 譜面為 .osz 供 Lazer 匯入 ...");
 
-                foreach (var (folderName, fullPath, _) in plan.StableFoldersToPackForLazer)
+                for (int i = 0; i < total; i++)
                 {
+                    var (folderName, fullPath, _) = plan.StableFoldersToPackForLazer[i];
+                    ReportProgress($"正在打包 Lazer 匯入譜面 ({i + 1}/{total})...", 0.55 + 0.20 * (i + 1) / total);
+
                     string baseZip = HardlinkHelper.SanitizeFileName(folderName, 100);
                     string oszPath = Path.Combine(_cfg.StagingDir, baseZip + ".osz");
                     int suffix = 1;
@@ -416,12 +497,12 @@ public sealed class SyncEngine
                     ZipFile.CreateFromDirectory(fullPath, oszPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
                     lazerImportQueue.Add(oszPath);
                 }
-                Console.WriteLine($"       已打包 {lazerImportQueue.Count} 個 .osz 至 {_cfg.StagingDir}");
+                Log($"       已打包 {lazerImportQueue.Count} 個 .osz 至 {_cfg.StagingDir}");
             }
 
             if (plan.StableReplaysToImportToLazer.Count > 0)
             {
-                Console.WriteLine($"[執行] 已排入 {plan.StableReplaysToImportToLazer.Count} 筆 Stable 重播 (.osr) 供 Lazer 啟動時匯入。");
+                Log($"[執行] 已排入 {plan.StableReplaysToImportToLazer.Count} 筆 Stable 重播 (.osr) 供 Lazer 啟動時匯入。");
                 foreach (var rep in plan.StableReplaysToImportToLazer)
                 {
                     lazerImportQueue.Add(rep.FilePath);
@@ -432,26 +513,98 @@ public sealed class SyncEngine
         // 4. Collections Lazer -> Stable
         if (willWriteStableCol)
         {
+            ReportProgress("正在更新 Stable 收藏夾...", 0.82);
             string colDbPath = Path.Combine(_cfg.StableDir, "collection.db");
             StableDb.WriteCollectionDb(colDbPath, plan.StableCollectionVersion, plan.MergedCollections);
-            Console.WriteLine($"[執行] 已更新 Stable collection.db（+{plan.CollectionsAddedToStable} 資料夾, +{plan.CollectionHashesAddedToStable} 首）。");
+            Log($"[執行] 已更新 Stable collection.db（+{plan.CollectionsAddedToStable} 資料夾, +{plan.CollectionHashesAddedToStable} 首）。");
         }
 
         // 5. Collections Stable -> Lazer
         if (willWriteLazerCol)
         {
+            ReportProgress("正在更新 Lazer 收藏夾...", 0.92);
             string realmPath = Path.Combine(_cfg.LazerDataDir, "client.realm");
             var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, plan.MergedCollections);
-            Console.WriteLine($"[執行] 已安全寫入 Lazer client.realm 收藏夾（+{addedCols} 資料夾, +{addedHashes} 首）。");
+            Log($"[執行] 已安全寫入 Lazer client.realm 收藏夾（+{addedCols} 資料夾, +{addedHashes} 首）。");
         }
 
         state.Save(_cfg.StateFile);
+        ReportProgress("同步作業完成", 1.0);
         return lazerImportQueue;
+    }
+
+    /// <summary>
+    /// Exports a Lazer beatmapset as an uncompressed .osz archive directly into targetSongsDir.
+    /// Uses atomic .tmp + File.Move and enforces path traversal validation on archive entries.
+    /// </summary>
+    public static (string OszFileName, int AddedFiles, int MissingFiles) ExportLazerSetAsOsz(
+        LazerBeatmapSetInfo set,
+        string lazerDataDir,
+        string targetSongsDir)
+    {
+        Directory.CreateDirectory(targetSongsDir);
+
+        string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
+        string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}", 110);
+        string oszPath = Path.Combine(targetSongsDir, baseName + ".osz");
+        int suffix = 1;
+        while (File.Exists(oszPath))
+        {
+            oszPath = Path.Combine(targetSongsDir, $"{baseName} ({suffix++}).osz");
+        }
+
+        string tempPath = oszPath + ".tmp";
+        int addedFiles = 0;
+        int missingFiles = 0;
+        string virtualRoot = Path.GetFullPath(Path.Combine(targetSongsDir, "__osz_root__")) + Path.DirectorySeparatorChar;
+
+        try
+        {
+            using (var zip = ZipFile.Open(tempPath, ZipArchiveMode.Create))
+            {
+                var addedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var f in set.Files)
+                {
+                    string src = LazerDb.GetHashedFilePath(lazerDataDir, f.FileHash);
+                    if (!File.Exists(src))
+                    {
+                        missingFiles++;
+                        continue;
+                    }
+
+                    string normalizedWin = f.Filename
+                        .Replace('/', Path.DirectorySeparatorChar)
+                        .TrimStart(Path.DirectorySeparatorChar);
+                    string resolved = Path.GetFullPath(Path.Combine(virtualRoot, normalizedWin));
+                    if (!resolved.StartsWith(virtualRoot, StringComparison.OrdinalIgnoreCase))
+                        continue; // path traversal guard
+
+                    string entryName = resolved[virtualRoot.Length..].Replace(Path.DirectorySeparatorChar, '/');
+                    if (string.IsNullOrWhiteSpace(entryName) || !addedEntries.Add(entryName))
+                        continue;
+
+                    zip.CreateEntryFromFile(src, entryName, CompressionLevel.NoCompression);
+                    addedFiles++;
+                }
+            }
+
+            File.Move(tempPath, oszPath, overwrite: true);
+            return (Path.GetFileName(oszPath), addedFiles, missingFiles);
+        }
+        catch
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+            throw;
+        }
     }
 
     public void LaunchStable()
     {
-        Console.WriteLine($"[啟動] 正在啟動 osu!stable：{_cfg.StableExe}");
+        ReportProgress("正在啟動 osu!stable...", 1.0);
+        Log($"[啟動] 正在啟動 osu!stable：{_cfg.StableExe}");
         Process.Start(new ProcessStartInfo
         {
             FileName = _cfg.StableExe,
@@ -462,7 +615,8 @@ public sealed class SyncEngine
 
     public void LaunchLazer(List<string> importFiles, SyncState state, SyncPlan plan)
     {
-        Console.WriteLine($"[啟動] 正在啟動 osu!lazer：{_cfg.LazerExe}");
+        ReportProgress("正在啟動 osu!lazer...", 1.0);
+        Log($"[啟動] 正在啟動 osu!lazer：{_cfg.LazerExe}");
         if (importFiles.Count == 0)
         {
             Process.Start(new ProcessStartInfo
@@ -476,10 +630,11 @@ public sealed class SyncEngine
 
         // Split into safe CLI batches (<16,000 chars and <= MaxLazerCliBatchFiles per batch)
         var batches = BuildCliBatches(importFiles, _cfg.MaxLazerCliBatchFiles, 16000);
-        Console.WriteLine($"       將分 {batches.Count} 批把 {importFiles.Count} 個檔案傳遞給 osu!lazer 自動匯入...");
+        Log($"       將分 {batches.Count} 批把 {importFiles.Count} 個檔案傳遞給 osu!lazer 自動匯入...");
 
         for (int i = 0; i < batches.Count; i++)
         {
+            ReportProgress($"正在送出 Lazer 匯入批次 ({i + 1}/{batches.Count})...", (double)(i + 1) / batches.Count);
             var psi = new ProcessStartInfo
             {
                 FileName = _cfg.LazerExe,
@@ -490,7 +645,7 @@ public sealed class SyncEngine
                 psi.ArgumentList.Add(f);
 
             Process.Start(psi);
-            Console.WriteLine($"       已送出第 {i + 1}/{batches.Count} 批（{batches[i].Count} 檔）");
+            Log($"       已送出第 {i + 1}/{batches.Count} 批（{batches[i].Count} 檔）");
 
             if (i < batches.Count - 1)
             {
@@ -556,7 +711,7 @@ public sealed class SyncEngine
                 File.Copy(realmPath, Path.Combine(slotDir, "client.realm"), overwrite: true);
         }
 
-        Console.WriteLine($"[備份] 已建立資料庫備份：{slotDir}");
+        Log($"[備份] 已建立資料庫備份：{slotDir}");
 
         // Prune old backups
         var dirs = new DirectoryInfo(_cfg.BackupDir)

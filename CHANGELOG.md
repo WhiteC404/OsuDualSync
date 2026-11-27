@@ -1,0 +1,32 @@
+# Changelog
+
+本專案變更紀錄遵循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/) 規範。
+
+## [Unreleased]
+
+### Added
+- 新增深色 WPF 圖形啟動器 `src/OsuDualSync.Gui`（發佈為 `publish/OsuDualSyncLauncher.exe`），全程無黑框終端機：
+  - 主介面自動掃描差異、呈現四項同步指標卡片、提供即時設定與模式切換，以及可摺疊詳細預覽紀錄。
+  - 支援 `--launch stable` / `--launch lazer` 精簡浮動進度卡片模式，同步完畢自動開啟遊戲並關閉視窗。
+  - 內建自訂多解析度圖示與一鍵建立原版圖示桌面捷徑功能（另提供 `scripts/Install-Shortcuts.ps1`）。
+- 新增 `SyncConfig.LazerToStableMode`（`Hardlink` / `Osz`）可切換設定與 `SyncEngine.ExportLazerSetAsOsz` 原子 `.osz` 匯出功能，讓使用者可在「零空間硬連結」與「無橘框免按 F5 的 `.osz` 自動匯入」之間自由切換。
+- 擴充 `SyncEngine` 支援日誌與進度回報回呼，並新增 2 項單元測試（共 8 項）。
+- 新增 [AGENTS.md](AGENTS.md)，規範專案開發與 AI 協作的資料安全紅線、技術約束與驗證流程。
+- 新增 [docs/sync-spec.md](docs/sync-spec.md)，完整記載同步演算法、去重規則、資料庫格式、CLI 與設定檔規格。
+- 新增 `CHANGELOG.md` 維護版本異動紀錄。
+
+## [0.1.0] - 2026-11-27
+
+### Added
+- 初始化 `OsuDualSync` 解決方案（`net6.0` + `Realm 20.1.0`）與 Git 倉庫（初始提交 `e7ef61b`）。
+- 實作 Stable 二進位資料庫與重播解析（`StableDb.cs`）：
+  - 支援 `osu!.db`（相容 `20250107` 起 float 星數字典，實測版本 `20261118`）、`scores.db`（實測版本 `20261118`）、`collection.db` 原子讀寫與 `Data\r\*.osr` 掃描。
+- 實作 Lazer 動態資料庫存取（`LazerDb.cs`）：
+  - 支援唯讀快照讀取、`BeatmapCollection` 欄位預檢與動態寫入，以及 `SharedRealmHandle.GetSchemaVersion()` 唯讀磁碟 Schema Version 探針（實測 `SchemaVersion = 52`）。
+- 實作雙向同步核心與啟動器（`SyncEngine.cs`、`Program.cs`、`HardlinkHelper.cs`、`SyncConfig.cs`）：
+  - Lazer → Stable 譜面同槽 NTFS Hardlink 還原（含路徑遍歷防護與跨槽備援複製）。
+  - Stable → Lazer 譜面無壓縮 `.osz` 打包與重播 `.osr` 過濾去重後分批 CLI 匯入（啟動 Stable 時自動略過打包）。
+  - 雙向收藏夾聯集合併、自動讀取 `%APPDATA%\osu\storage.ini`、寫前 `osu!` 程序鎖定檢查與時間戳備份輪替。
+  - CLI 支援 `--dry-run`、`--sync`、`--launch stable|lazer`、`--test-realm-write-copy`、`--reset-sent-replays`、`--config` 與互動式選單。
+- 新增 xUnit 單元測試專案（`tests/OsuDualSync.Tests`，6 項核心測試全數通過）。
+- 新增建置與快速啟動腳本（`scripts/Build-Publish.ps1`、`DryRun.bat`、`Launch-Stable.bat`、`Launch-Lazer.bat`）與 `README.md`。

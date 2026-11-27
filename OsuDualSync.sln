@@ -11,6 +11,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{FFE2AEF4
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OsuDualSync.Tests", "tests\OsuDualSync.Tests\OsuDualSync.Tests.csproj", "{E4656042-AEE0-4103-9E96-477E8824E603}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OsuDualSync.Gui", "src\OsuDualSync.Gui\OsuDualSync.Gui.csproj", "{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -28,9 +30,14 @@ Global
 		{E4656042-AEE0-4103-9E96-477E8824E603}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{E4656042-AEE0-4103-9E96-477E8824E603}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{E4656042-AEE0-4103-9E96-477E8824E603}.Release|Any CPU.Build.0 = Release|Any CPU
+		{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{F4E132D6-2FC3-4365-9139-093EB28E4361} = {351E9DE6-1DC9-4687-B1C5-6BCC1D084592}
 		{E4656042-AEE0-4103-9E96-477E8824E603} = {FFE2AEF4-91AC-4AB5-9528-6D9A496056C9}
+		{13D81A03-A9A8-4304-9B6B-48F8C0CF4D08} = {351E9DE6-1DC9-4687-B1C5-6BCC1D084592}
 	EndGlobalSection
 EndGlobal

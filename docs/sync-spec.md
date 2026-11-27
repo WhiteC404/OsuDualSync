@@ -1,0 +1,195 @@
+# OsuDualSync 技術與同步規格
+
+本文件定義 `OsuDualSync` 的同步模型、資料格式解析規格、CLI 與設定檔契約、安全機制與已知限制，作為實作與後續擴充的單一真相來源（Source of Truth）。
+
+---
+
+## 1. 設計目標與核心原則
+
+1. **只做安全增補，不做破壞性同步**：譜面、成績與收藏夾皆採「增量補齊 / 聯集合併」，不執行刪除傳播，避免單邊誤刪造成雙邊資料遺失。
+2. **同槽零空間冗餘**：當 `osu!lazer` 與 `osu!stable` 位於同一個 NTFS 磁碟區時，Lazer → Stable 譜面還原優先使用 Win32 `CreateHardLinkW` 建立硬連結；僅於跨磁碟區或單檔連結數超限（>1023）時自動回退為 `File.Copy`。
+3. **複雜表單交由官方本體處理**：`osu!lazer` 的 Realm Schema 隨版本頻繁異動，因此譜面與成績匯入一律透過 `osu!.exe` CLI 參數委派給官方本體，不直接寫入 `BeatmapSet` 或 `Score`。
+4. **寫前必檢、寫前必備份**：所有實質寫入皆受限於程序鎖定檢查、備份與輪替、以及 Realm 欄位預檢。
+
+---
+
+## 2. 同步能力矩陣
+
+| 項目 | 方向 | 機制 | 修改目標 | 預設開關 |
+| :--- | :--- | :--- | :--- | :--- |
+| 譜面 | Lazer → Stable | 讀取 `client.realm` + `files/`，依 `LazerToStableMode` 採 NTFS Hardlink（預設，失敗回退複製）或無壓縮 `.osz` 匯出至 `Songs/` | `StableDir\Songs\*`、`StateFile` | `SyncBeatmapsLazerToStable = true`<br>`LazerToStableMode = Hardlink` |
+| 譜面 | Stable → Lazer | 將缺少譜面打包為無壓縮 `.osz` 至 `StagingDir`，由 `osu!lazer` CLI 分批匯入 | `StagingDir\*.osz` → Lazer 本體匯入 | `SyncBeatmapsStableToLazer = true` |
+| 本機成績 | Stable → Lazer | 比對 `scores.db` 與 `Data\r\*.osr`，由 `osu!lazer` CLI 分批匯入 | Lazer 本體匯入、`StateFile` | `SyncScoresStableToLazer = true` |
+| 本機成績 | Lazer → Stable | **不支援**（Lazer Mod／計分模型不相容且直接寫入 `scores.db` 具重置風險） | — | — |
+| 收藏夾 | Lazer ↔ Stable | 雙邊聯集合併；寫入 Stable `collection.db` 與 Lazer `BeatmapCollection` | `collection.db`、`client.realm` | `SyncCollectionsLazerToStable = true`<br>`SyncCollectionsStableToLazer = true` |
+
+---
+
+## 3. 同步演算法與去重規則
+
+分析階段由 `SyncEngine.Analyze(SyncState)` 執行，純唯讀且不修改任何檔案；執行階段由 `SyncEngine.Execute(plan, state, dryRun, stageForLazer)` 負責。
+
+### 3.1 譜面：Lazer → Stable（NTFS Hardlink / `.osz` 可切換）
+
+1. 從 `client.realm` 讀取所有 `DeletePending == false` 的 `BeatmapSet`。
+2. 略過以下項目：
+   - `Protected == true`（Lazer 內建教學／介紹譜面）。
+   - 無有效難度 MD5 或無關聯檔案的譜面集。
+   - 譜面集內**任一**難度 MD5 已存在於 Stable `osu!.db`（視為該譜面集已存在）。
+   - `SyncState.LazerSetToStableFolder` 已有該 `BeatmapSet.ID` 紀錄且對應的 `Songs\<folder 或 .osz>` 仍存在（避免尚未在 Stable 按 `F5` 或啟動自動解壓前重複輸出）。
+3. 目標名稱：
+   - 前綴：`OnlineID > 0` 使用 `OnlineID`，否則使用 `lazer_<Guid前8碼>`。
+   - 清理：`HardlinkHelper.SanitizeFileName($"{prefix} {Artist} - {Title}")`，衝突時依序附加 ` (1)`、` (2)` ...。
+4. 檔案還原與安全防護：
+   - 來源檔案位於 `LazerDataDir\files\<hash[0]>\<hash[0..2]>\<hash>`；缺檔則計數略過。
+   - **Hardlink 模式（預設）**：驗證目標路徑位於資料夾前綴之內（Path Traversal 防護），呼叫 `HardlinkHelper.LinkOrCopy(src, dest)` 建立硬連結。
+   - **`.osz` 模式（`LazerToStableMode = Osz`）**：經同樣的路徑遍歷防護後，將檔案以 `CompressionLevel.NoCompression` 寫入 `Songs\<name>.osz.tmp` 再以 `File.Move(..., overwrite: true)` 原子替換為 `.osz`，供 Stable 啟動時自動靜默解壓（不觸發手動修改提示且免按 `F5`）。
+   - 完成後將 `set.Id -> folderName 或 oszFileName` 寫入 `SyncState`。
+
+### 3.2 譜面：Stable → Lazer（`.osz` 打包與匯入）
+
+1. 將 `osu!.db` 紀錄依 `FolderName`（忽略大小寫）分組，略過實體目錄不存在或無有效 MD5 的分組。
+2. 僅當該資料夾內**所有**難度 MD5 皆不存在於 Lazer `AllBeatmapMd5` 時，排入 `StableFoldersToPackForLazer`。
+3. 執行階段僅在 `stageForLazer == true`（即 `--launch lazer` 或 `--sync`）時執行打包；`--launch stable` 會略過打包以避免無謂磁碟 I/O：
+   - 先清理 `StagingDir` 內既有 `*.osz`。
+   - 檔名經 `SanitizeFileName(folderName, maxLength: 100)` 清理，衝突時遞增 `_1`、`_2` ...。
+   - 以 `CompressionLevel.NoCompression` 建立 `.osz` 壓縮檔（加速打包與匯入）並加入 `lazerImportQueue`。
+
+### 3.3 本機成績：Stable → Lazer（`.osr` 匯入）
+
+1. 掃描 `StableDir\Data\r\*.osr`（僅頂層目錄），解析 `.osr` 檔頭並計算整檔 SHA-256；小於 30 bytes、缺少 `BeatmapMd5` 或讀取例外者安全略過。
+2. 過濾規則：
+   - `TotalScore <= 0`：略過。
+   - **本機成績過濾**：當 `OnlySyncScoresInScoresDb == true` 且 `scores.db` 存在時，重播必須命中 `scores.db` 的 `ReplayMd5` 或 `(BeatmapMd5, TimestampTicks)`，否則計入 `SkippedReplaysNotInScoresDb`（藉此排除觀戰或外部下載重播）。
+   - **譜面存在檢查**：`BeatmapMd5` 必須已存在於 Lazer `AllBeatmapMd5`，否則計入 `SkippedReplaysWaitingForBeatmap`（待譜面先匯入 Lazer 後於下次同步自動補齊）。
+3. 四層去重（任一命中即計入 `SkippedReplaysAlreadyInLazer`）：
+   - 重播檔 SHA-256 已存在於任一 Lazer `Score.Files` 雜湊清單。
+   - 重播 `ReplayMd5` 已存在於 Lazer `Score.Hash`。
+   - 重播檔 SHA-256 已記錄於 `SyncState.SentReplaySha256`。
+   - **成績簽章比對**：同 `BeatmapMd5` 下存在 Lazer 成績同時滿足：
+     - `LegacyTotalScore == rep.TotalScore || TotalScore == rep.TotalScore`
+     - `MaxCombo == rep.MaxCombo`
+     - `|ls.DateUtc - rep.TimestampUtc| <= 3.0 秒`
+4. 執行階段於 `stageForLazer == true` 時將待匯入 `.osr` 原檔路徑加入 `lazerImportQueue`；於 `LaunchLazer` 實際送出後將其 SHA-256 記入 `SyncState.SentReplaySha256`（可用 `--reset-sent-replays` 清除重算）。
+
+### 3.4 收藏夾：雙向聯集合併
+
+1. 收藏夾名稱採區分大小寫比對（`StringComparer.Ordinal`）；其下難度 MD5 採不區分大小寫聯集（`StringComparer.OrdinalIgnoreCase`）並正規化為小寫。
+2. 寫入 Stable（`SyncCollectionsLazerToStable == true` 且有新增資料夾或曲目）：
+   - 保留原 `collection.db` 版本號（若檔案不存在預設 `20250107`）。
+   - 先寫入 `collection.db.tmp`，完成後以 `File.Move(..., overwrite: true)` 原子替換。
+   - 輸出時收藏夾名稱與 MD5 皆依 `StringComparer.Ordinal` 排序，確保寫出結果具決定性。
+3. 寫入 Lazer（`SyncCollectionsStableToLazer == true` 且有新增資料夾或曲目）：
+   - 以 `RealmConfiguration { IsReadOnly = false, IsDynamic = true }` 開啟 `client.realm`。
+   - 驗證 `BeatmapCollection` 存在且具備欄位 `ID`、`Name`、`BeatmapMD5Hashes`、`LastModified`，缺一即中止拋出例外。
+   - 在單一 `realm.Write` 交易內：既有收藏夾僅補入缺少的 MD5 並更新 `LastModified = DateTimeOffset.UtcNow`；新收藏夾則以 `Guid.NewGuid()` 建立並寫入排序後的 MD5 清單。
+
+---
+
+## 4. Lazer CLI 批次派送機制
+
+`SyncEngine.LaunchLazer` 透過 `ProcessStartInfo`（`UseShellExecute = false`，逐項加入 `ArgumentList`）啟動 `LazerExe`：
+
+- 若 `importFiles` 為空，直接以 `UseShellExecute = true` 啟動 `osu!lazer`。
+- 若有待匯入檔案，經 `SyncEngine.BuildCliBatches(importFiles, MaxLazerCliBatchFiles, maxChars: 16000)` 分批：
+  - 單批檔數上限：預設 `40`（`MaxLazerCliBatchFiles`）。
+  - 單批命令列字元上限：`16,000`（每檔以 `path.Length + 3` 估算，低於 Windows `CreateProcess` 32,767 字元上限）。
+- 第一批送出後等待 `LazerIpcWaitSeconds`（預設 `8` 秒）待 `osu!lazer` 完成啟動與 IPC 註冊；後續各批之間間隔 `2` 秒。
+
+---
+
+## 5. 支援的資料庫與二進位格式
+
+### 5.1 Stable `osu!.db`（唯讀）
+- 字串格式：`osu! string`（`0x00` 表示空字串；`0x0b` 後接 ULEB128 位元組長度與 UTF-8 內容）。
+- 版本分支處理：
+  - `version < 20191106`：每筆譜面開頭含 4-byte entry size。
+  - `version < 20140609`：AR/CS/HP/OD 為 4 個 `byte`，尾端含額外 `Int16`，且無四模式星數字典。
+  - `version >= 20140609`：AR/CS/HP/OD 為 4 個 `float`，並含 4 組星數字典（std / taiko / ctb / mania）；字典鍵型別為 `0x08`（`Int32`），值型別同時相容 `0x0c`（`Single`，`>= 20250107`）與 `0x0d`（`Double`，`< 20250107`）。
+- 已實測版本：`20261118`。
+
+### 5.2 Stable `scores.db`（唯讀）
+- 讀取版本號與依譜面 MD5 分組的本機成績紀錄。
+- 當 `(mods & (1 << 23)) != 0`（Target Practice Mod）時額外跳過 8-byte `double` 欄位。
+- 已實測版本：`20261118`。
+
+### 5.3 Stable `collection.db`（讀寫）
+- 結構：`Int32 version` → `Int32 collectionCount` → 重複 `osu! string name`、`Int32 mapCount`、`mapCount` 個 `osu! string md5`。
+
+### 5.4 Stable `Data\r\*.osr`（唯讀）
+- 讀取開頭欄位至 `Int64 ticks`（UTC `.NET DateTime` Ticks），搭配全檔 SHA-256 用於過濾與去重。
+
+### 5.5 Lazer `client.realm`（唯讀快照 + 動態收藏夾寫入）
+- 依賴：`Realm` `20.1.0`（啟用 `<DisableFody>true</DisableFody>`，純 Dynamic API）。
+- 讀取資料表：`BeatmapSet`（含 `Beatmaps`、`Metadata`、`Files`）、`Score`（含 `Files`）、`BeatmapCollection`。
+- 磁碟 Schema Version 探測：`LazerDb.ProbeOnDiskSchemaVersion` 以唯讀動態模式開啟後反射呼叫 `SharedRealmHandle.GetSchemaVersion()`。
+- 已實測版本：Schema Version `52`。
+
+---
+
+## 6. CLI 與設定／狀態契約
+
+### 6.1 命令列參數
+
+| 參數 | 行為說明 | 是否改動正式檔案 |
+| :--- | :--- | :---: |
+| （無參數） | 啟動互動式文字選單（1: 啟動 Stable / 2: 啟動 Lazer / 3: Dry-Run / 4: 僅同步 / 0: 離開） | 視選項 |
+| `--dry-run` | 完整分析並輸出摘要與前 10 項預覽（含收藏夾差異明細） | 否 |
+| `--sync` | 執行同步與 Lazer `.osz` 打包，但不啟動任一遊戲 | 是 |
+| `--launch stable` | 執行同步（略過 `.osz` 打包）並啟動 `osu!stable` | 是 |
+| `--launch lazer` | 執行同步、打包 `.osz` 並透過 CLI 分批啟動／匯入 `osu!lazer` | 是 |
+| `--test-realm-write-copy` | 複製 `client.realm` 至系統暫存檔測試動態收藏夾寫入，驗證前後 `SchemaVersion`、`BeatmapSet` 與 `Score` 數量完全一致後清理暫存檔 | 否 |
+| `--reset-sent-replays` | 清空 `SyncState.SentReplaySha256` 並存檔（可單獨執行或搭配其他參數） | 僅更新 `StateFile` |
+| `--config <path>` | 指定自訂 `config.json` 路徑（預設為執行檔所在目錄的 `config.json`） | — |
+| `--help` / `-h` / `/?` | 顯示用法說明 | 否 |
+
+**退出碼**：`0` 正常完成、`1` 執行期錯誤、`2` 不支援的 `--launch` 參數。
+
+### 6.2 設定檔（`config.json`）
+
+首次啟動若檔案不存在會自動建立。`RefreshDetectedPaths()` 每次載入時都會檢查 `%APPDATA%\osu\storage.ini` 的 `FullPath`（若該目錄存在即自動更新 `LazerDataDir`），並在 `LazerExe` 不存在時嘗試回退至 `%LOCALAPPDATA%\osulazer\osu!.exe`。
+
+| 欄位 | 型別 | 預設值 | 說明 |
+| :--- | :--- | :--- | :--- |
+| `StableDir` | `string` | `E:\osu!` | Stable 根目錄 |
+| `StableExe` | `string` | `E:\osu!\osu!.exe` | Stable 執行檔路徑 |
+| `LazerDataDir` | `string` | `E:\osu!lazer\osu-lazer` | Lazer 資料目錄（受 `storage.ini` 自動覆寫） |
+| `LazerExe` | `string` | `%LOCALAPPDATA%\osulazer\current\osu!.exe` | Lazer 執行檔路徑 |
+| `BackupDir` | `string` | `E:\osu!lazer\OsuDualSync_Backups` | 資料庫寫前備份目錄 |
+| `StagingDir` | `string` | `E:\osu!lazer\OsuDualSync_Staging` | `.osz` 打包暫存目錄 |
+| `StateFile` | `string` | `E:\osu!lazer\OsuDualSync_state.json` | 同步狀態紀錄檔路徑 |
+| `SyncBeatmapsLazerToStable` | `bool` | `true` | 啟用 Lazer → Stable 譜面同步 |
+| `LazerToStableMode` | `enum` (`Hardlink` \| `Osz`) | `Hardlink` | Lazer → Stable 譜面同步方式（同槽硬連結或 `.osz` 自動匯入） |
+| `SyncBeatmapsStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 譜面 `.osz` 匯入 |
+| `SyncScoresStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 重播 `.osr` 匯入 |
+| `OnlySyncScoresInScoresDb` | `bool` | `true` | 僅匯入列於 `scores.db` 的本機成績重播 |
+| `SyncCollectionsLazerToStable` | `bool` | `true` | 啟用 Lazer → Stable 收藏夾合併 |
+| `SyncCollectionsStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 收藏夾合併 |
+| `MaxBackupsToKeep` | `int` | `5` | 保留最新備份份數 |
+| `MaxLazerCliBatchFiles` | `int` | `40` | Lazer CLI 單批最大檔案數 |
+| `LazerIpcWaitSeconds` | `int` | `8` | 啟動 Lazer 首尾批次間 IPC 等待秒數 |
+
+### 6.3 狀態檔（`OsuDualSync_state.json`）
+
+| 欄位 | 型別 | 用途 |
+| :--- | :--- | :--- |
+| `LazerSetToStableFolder` | `Dictionary<string, string>` | 記錄已硬連結至 Stable 的 Lazer `BeatmapSet.ID` 與目標資料夾名稱 |
+| `SentReplaySha256` | `HashSet<string>` | 記錄已送交 Lazer 匯入的重播檔 SHA-256，防止重複傳送 |
+| `LastSyncUtc` | `DateTimeOffset?` | 最近一次儲存狀態的 UTC 時間 |
+
+---
+
+## 7. 安全機制與驗證要求
+
+1. **程序鎖定保護**：執行任何非 Dry-Run 寫入前呼叫 `SyncEngine.IsOsuRunning()`，只要偵測到進程名稱為 `osu!` 即中止並拋出例外。
+2. **自動備份與輪替**：寫入 `collection.db` 或 `client.realm` 前，建立 `BackupDir\yyyyMMdd_HHmmss\` 備份實際將被修改的資料庫，並依時間倒序僅保留最新 `MaxBackupsToKeep` 份。
+3. **副本驗證**：任何涉及 `client.realm` 讀寫或套件升級的變更，皆須通過 `--test-realm-write-copy`，確保寫入前後 `SchemaVersion`、`BeatmapSet` 數與 `Score` 數一致。
+
+---
+
+## 8. 已知限制與邊界條件
+
+- **不支援刪除同步**：在單邊刪除譜面或移出收藏夾後，另一邊保留的資料會於下次同步重新補回。
+- **不支援部分難度拆補**：譜面比對以「任一難度 MD5 重疊即視為該套譜面已存在」為準，不會針對同一譜面集補齊缺少的單一難度。
+- **Stable 需手動重新整理**：透過硬連結新增至 `Songs/` 的譜面，若開啟 Stable 後未立即出現在選歌清單，需於選歌畫面按 `F5` 重新整理資料庫。
+- **首次匯入重播的兩階段特性**：若某筆 Stable 重播對應的譜面尚未存在於 Lazer，該重播會先暫緩（`SkippedReplaysWaitingForBeatmap`），待譜面隨該次 `--launch lazer` 匯入後，於下次同步自動補匯重播。

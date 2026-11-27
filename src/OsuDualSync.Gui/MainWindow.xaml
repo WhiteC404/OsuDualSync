@@ -1,0 +1,251 @@
+<Window x:Class="OsuDualSync.Gui.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OsuDualSync"
+        Width="700"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        FontFamily="Microsoft JhengHei UI, Segoe UI"
+        Icon="Assets/app.ico">
+
+    <Border Margin="14" Background="{StaticResource BgDeepBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+            BorderThickness="1" CornerRadius="16">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.55" Color="#000000"/>
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/> <!-- Accent top strip -->
+                <RowDefinition Height="Auto"/> <!-- Title Bar -->
+                <RowDefinition Height="Auto"/> <!-- Hero Launch Buttons -->
+                <RowDefinition Height="Auto"/> <!-- 4 Metric Cards -->
+                <RowDefinition Height="Auto"/> <!-- Settings Card -->
+                <RowDefinition Height="Auto"/> <!-- Expandable Log Panel -->
+                <RowDefinition Height="Auto"/> <!-- Bottom Status & Progress -->
+            </Grid.RowDefinitions>
+
+            <!-- Subtle dual-tone top accent line -->
+            <Border Grid.Row="0" Height="3" CornerRadius="16,16,0,0">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                        <GradientStop Color="#FF66AA" Offset="0"/>
+                        <GradientStop Color="#7C6BFF" Offset="0.55"/>
+                        <GradientStop Color="#4EB8FF" Offset="1"/>
+                    </LinearGradientBrush>
+                </Border.Background>
+            </Border>
+
+            <!-- Custom Draggable Title Bar -->
+            <Grid Grid.Row="1" Margin="20,14,16,10" Background="Transparent" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="34" Height="34" CornerRadius="17" Background="#1E1E2E" BorderThickness="2" Margin="0,0,12,0">
+                        <Border.BorderBrush>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#FF66AA" Offset="0"/>
+                                <GradientStop Color="#5AC8FA" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.BorderBrush>
+                        <TextBlock Text="⇄" Foreground="White" FontSize="16" FontWeight="Bold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-1,0,0"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="OsuDualSync" Foreground="{StaticResource TextPrimaryBrush}"
+                                   FontSize="16" FontWeight="Bold"/>
+                        <TextBlock x:Name="SubtitleText" Text="osu!stable ↔ osu!lazer 雙向同步啟動器"
+                                   Foreground="{StaticResource TextMutedBrush}" FontSize="11"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="RefreshBtn" Content="↻ 重新掃描" Style="{StaticResource SubtleButtonStyle}"
+                            Margin="0,0,10,0" Padding="10,5" Click="RefreshBtn_Click"/>
+                    <Button Content="─" Style="{StaticResource TitleBarButtonStyle}" Margin="0,0,4,0" Click="MinimizeBtn_Click"/>
+                    <Button Content="✕" Style="{StaticResource TitleBarCloseButtonStyle}" Click="CloseBtn_Click"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- Hero Launch Cards -->
+            <UniformGrid Grid.Row="2" Columns="2" Margin="20,4,20,12">
+                <!-- Launch Stable -->
+                <Button x:Name="LaunchStableBtn" Style="{StaticResource HeroLaunchButtonStyle}"
+                        Background="{StaticResource StableAccentGradient}"
+                        BorderBrush="#FF8AC0" Margin="0,0,7,0" Click="LaunchStableBtn_Click">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="▶" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock Text="同步並啟動 osu!stable" FontSize="15" FontWeight="Bold"/>
+                        </StackPanel>
+                        <TextBlock x:Name="StableLaunchHintText" Grid.Row="1" Text="正在掃描差異..."
+                                   FontSize="11.5" Foreground="#FFE5F1" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                </Button>
+
+                <!-- Launch Lazer -->
+                <Button x:Name="LaunchLazerBtn" Style="{StaticResource HeroLaunchButtonStyle}"
+                        Background="{StaticResource LazerAccentGradient}"
+                        BorderBrush="#8DD5FF" Margin="7,0,0,0" Click="LaunchLazerBtn_Click">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="▶" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock Text="同步並啟動 osu!lazer" FontSize="15" FontWeight="Bold"/>
+                        </StackPanel>
+                        <TextBlock x:Name="LazerLaunchHintText" Grid.Row="1" Text="正在掃描差異..."
+                                   FontSize="11.5" Foreground="#E4F2FF" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                </Button>
+            </UniformGrid>
+
+            <!-- 4 Metric Summary Cards -->
+            <UniformGrid Grid.Row="3" Columns="4" Margin="20,0,20,12">
+                <Border Background="{StaticResource BgCardBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="Lazer → Stable 譜面" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11"/>
+                        <TextBlock x:Name="MetricL2SCount" Text="--" Foreground="{StaticResource OsuPinkBrush}"
+                                   FontSize="22" FontWeight="Bold" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="MetricL2SModeTag" Text="NTFS 硬連結" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Background="{StaticResource BgCardBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="3,0,3,0">
+                    <StackPanel>
+                        <TextBlock Text="Stable → Lazer 譜面" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11"/>
+                        <TextBlock x:Name="MetricS2LCount" Text="--" Foreground="{StaticResource LazerCyanBrush}"
+                                   FontSize="22" FontWeight="Bold" Margin="0,3,0,2"/>
+                        <TextBlock Text=".osz 打包匯入" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Background="{StaticResource BgCardBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="3,0,3,0">
+                    <StackPanel>
+                        <TextBlock Text="Stable → Lazer 成績" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11"/>
+                        <TextBlock x:Name="MetricScoresCount" Text="--" Foreground="#A78BFA"
+                                   FontSize="22" FontWeight="Bold" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="MetricScoresNote" Text=".osr 重播匯入" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Background="{StaticResource BgCardBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="5,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="雙向收藏夾合併" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11"/>
+                        <TextBlock x:Name="MetricColCount" Text="--" Foreground="{StaticResource SuccessBrush}"
+                                   FontSize="22" FontWeight="Bold" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="MetricColNote" Text="Stable +0 / Lazer +0" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+
+            <!-- Settings & Mode Switcher Card -->
+            <Border Grid.Row="4" Background="{StaticResource BgCardBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1" CornerRadius="12" Padding="15,12" Margin="20,0,20,12">
+                <StackPanel>
+                    <!-- Lazer -> Stable Mode Segmented Switch -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Lazer → Stable 譜面方式" Foreground="{StaticResource TextPrimaryBrush}"
+                                   FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                        <Border Grid.Column="1" Background="#14141E" BorderBrush="#2A2A3D" BorderThickness="1"
+                                CornerRadius="9" Padding="3">
+                            <UniformGrid Columns="2">
+                                <RadioButton x:Name="ModeHardlinkRadio" GroupName="L2SMode"
+                                             Content="NTFS 硬連結（省空間，需按 F5）"
+                                             Style="{StaticResource ModeSegmentRadioStyle}"
+                                             Checked="ModeRadio_Checked"/>
+                                <RadioButton x:Name="ModeOszRadio" GroupName="L2SMode"
+                                             Content=".osz 自動匯入（無橘框，免按 F5）"
+                                             Style="{StaticResource ModeSegmentRadioStyle}"
+                                             Checked="ModeRadio_Checked"/>
+                            </UniformGrid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Sync Toggles Row -->
+                    <WrapPanel Orientation="Horizontal" Margin="0,2,0,10">
+                        <CheckBox x:Name="ChkL2S" Content="譜面 L→S" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,16,4" Click="SyncOption_Changed"/>
+                        <CheckBox x:Name="ChkS2L" Content="譜面 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,16,4" Click="SyncOption_Changed"/>
+                        <CheckBox x:Name="ChkScores" Content="成績 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,16,4" Click="SyncOption_Changed"/>
+                        <CheckBox x:Name="ChkCollections" Content="收藏夾雙向" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,16,4" Click="SyncOption_Changed"/>
+                        <CheckBox x:Name="ChkScoresDbOnly" Content="僅限 scores.db 本機成績" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,0,4" Click="SyncOption_Changed"/>
+                    </WrapPanel>
+
+                    <!-- Action Utilities Row -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Button x:Name="CreateShortcutsBtn" Content="建立桌面捷徑（原版圖示）"
+                                Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="CreateShortcutsBtn_Click"/>
+                        <Button x:Name="SyncOnlyBtn" Grid.Column="1" Content="僅執行同步"
+                                Style="{StaticResource SubtleButtonStyle}" Click="SyncOnlyBtn_Click"/>
+                        <Button x:Name="ToggleLogBtn" Grid.Column="3" Content="▾ 展開詳細預覽 / 紀錄"
+                                Style="{StaticResource SubtleButtonStyle}" Click="ToggleLogBtn_Click"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Collapsible Detail Log Drawer -->
+            <Border x:Name="LogPanel" Grid.Row="5" Visibility="Collapsed"
+                    Background="#101018" BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="10" Margin="20,0,20,12">
+                <TextBox x:Name="LogTextBox"
+                         Height="165"
+                         IsReadOnly="True"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         Foreground="#C5CAE0"
+                         FontFamily="Cascadia Mono, Consolas, Microsoft JhengHei UI"
+                         FontSize="11.5"
+                         TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto"
+                         HorizontalScrollBarVisibility="Disabled"/>
+            </Border>
+
+            <!-- Bottom Status & Progress Footer -->
+            <Border Grid.Row="6" Background="#181824" BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="0,1,0,0" CornerRadius="0,0,16,16" Padding="20,10">
+                <StackPanel>
+                    <ProgressBar x:Name="MainProgressBar" Style="{StaticResource SleekProgressBarStyle}"
+                                 Minimum="0" Maximum="1" Value="0" Margin="0,0,0,7"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="StatusText" Text="準備就緒" Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontSize="11.5" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="PathSummaryText" Grid.Column="1" Foreground="{StaticResource TextMutedBrush}"
+                                   FontSize="11" Margin="12,0,0,0"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

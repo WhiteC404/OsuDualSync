@@ -18,6 +18,7 @@
 - 新增 `CHANGELOG.md` 維護版本異動紀錄。
 
 ### Fixed
+- 修正 Stable 與 Lazer 之間同 `BeatmapSetID > 0`（不同更新版本／不同 MD5）譜面反覆互蓋的乒乓同步問題：雙向譜面比對改為同時檢查正數 `OnlineID` 與難度 MD5，並避免同批次重複匯入同 `OnlineID` 譜面（未上傳圖仍純以 MD5 比對）。
 - 修正 WPF 啟動器高解析度／縮放模糊問題：將 `DropShadowEffect` 獨立至底層兄弟元素、移除整層 `OpacityMask` 點陣快取，並新增 `app.manifest` 啟用 `PerMonitorV2` DPI 感知與 ClearType Display 向量文字渲染。
 - 修正 WPF 無邊框啟動器頂部漸層線翹角變形與 `AllowsTransparency` + `SizeToContent` 底部圓角截斷問題。
 

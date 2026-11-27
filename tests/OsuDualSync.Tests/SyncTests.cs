@@ -203,4 +203,27 @@ public sealed class SyncTests : IDisposable
         Assert.Equal(@"C:\Games\osu!\osu!.exe", SyncConfig.ExtractExePathFromCommand(@"C:\Games\osu!\osu!.exe %1"));
         Assert.Null(SyncConfig.ExtractExePathFromCommand(""));
     }
+
+    [Fact]
+    public void BeatmapSetDeduplication_MatchesPositiveOnlineIdAndFallsBackToMd5ForUnsubmitted()
+    {
+        var lazerOnlineIds = new HashSet<int> { 1503327 };
+        var lazerMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "e0ceea80" };
+
+        // Same OnlineID (1503327) with a different updated .osu MD5 must be treated as already present
+        Assert.True(SyncEngine.IsStableFolderPresentInLazer(
+            new[] { 1503327 }, new[] { "446137db" }, lazerOnlineIds, lazerMd5s));
+
+        // Unsubmitted beatmap (OnlineID <= 0) must still rely on MD5 matching
+        Assert.False(SyncEngine.IsStableFolderPresentInLazer(
+            new[] { -1 }, new[] { "446137db" }, lazerOnlineIds, lazerMd5s));
+        Assert.True(SyncEngine.IsStableFolderPresentInLazer(
+            new[] { -1 }, new[] { "E0CEEA80" }, lazerOnlineIds, lazerMd5s));
+
+        // Reverse direction: Lazer -> Stable also deduplicates by positive OnlineID
+        Assert.True(SyncEngine.IsLazerSetPresentInStable(
+            1503327, new[] { "446137db" }, new HashSet<int> { 1503327 }, new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
+        Assert.False(SyncEngine.IsLazerSetPresentInStable(
+            -1, new[] { "446137db" }, new HashSet<int> { 1503327 }, new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
+    }
 }

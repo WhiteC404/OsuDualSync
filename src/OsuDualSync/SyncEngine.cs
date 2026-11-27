@@ -103,6 +103,10 @@ public sealed class SyncEngine
         var stableMd5Set = new HashSet<string>(
             stableMaps.Where(m => !string.IsNullOrEmpty(m.Md5Hash)).Select(m => m.Md5Hash),
             StringComparer.OrdinalIgnoreCase);
+        var stableOnlineSetIds = new HashSet<int>(
+            stableMaps.Where(m => m.BeatmapSetId > 0).Select(m => m.BeatmapSetId));
+        var lazerOnlineSetIds = new HashSet<int>(
+            lazer.BeatmapSets.Where(s => s.OnlineId > 0).Select(s => s.OnlineId));
 
         ReportProgress("正在比對譜面差異...", 0.60);
         // 1. Lazer -> Stable beatmaps (Hardlink or .osz)
@@ -113,8 +117,8 @@ public sealed class SyncEngine
                 if (set.Protected) continue; // Skip lazer built-in intro/tutorial maps
                 if (set.BeatmapMd5Hashes.Count == 0 || set.Files.Count == 0) continue;
 
-                // If any diff MD5 already exists in stable osu!.db, consider this set already present in stable
-                if (set.BeatmapMd5Hashes.Any(h => stableMd5Set.Contains(h)))
+                // If any diff MD5 or positive OnlineID already exists in stable osu!.db, consider this set already present
+                if (IsLazerSetPresentInStable(set.OnlineId, set.BeatmapMd5Hashes, stableOnlineSetIds, stableMd5Set))
                     continue;
 
                 // Also check if we previously synced it (folder for Hardlink or .osz file for Osz mode) and it still exists
@@ -136,6 +140,7 @@ public sealed class SyncEngine
                 .Where(m => !string.IsNullOrWhiteSpace(m.FolderName))
                 .GroupBy(m => m.FolderName, StringComparer.OrdinalIgnoreCase);
 
+            var queuedOnlineSetIds = new HashSet<int>();
             foreach (var grp in stableGroups)
             {
                 var fullFolder = Path.Combine(songsDir, grp.Key);
@@ -144,11 +149,16 @@ public sealed class SyncEngine
                 var hashes = grp.Select(g => g.Md5Hash).Where(h => !string.IsNullOrEmpty(h)).Distinct().ToList();
                 if (hashes.Count == 0) continue;
 
-                // If NONE of the difficulties exist in lazer, queue this mapset
-                if (!hashes.Any(h => lazer.AllBeatmapMd5.Contains(h)))
-                {
-                    plan.StableFoldersToPackForLazer.Add((grp.Key, fullFolder, hashes.Count));
-                }
+                var setIds = grp.Select(g => g.BeatmapSetId).Where(id => id > 0).Distinct().ToList();
+
+                // Skip if any diff MD5 or positive BeatmapSetId already exists in lazer (or already queued in this batch)
+                if (IsStableFolderPresentInLazer(setIds, hashes, lazerOnlineSetIds, lazer.AllBeatmapMd5))
+                    continue;
+                if (setIds.Any(id => queuedOnlineSetIds.Contains(id)))
+                    continue;
+
+                foreach (var id in setIds) queuedOnlineSetIds.Add(id);
+                plan.StableFoldersToPackForLazer.Add((grp.Key, fullFolder, hashes.Count));
             }
         }
 
@@ -275,6 +285,28 @@ public sealed class SyncEngine
 
         ReportProgress("掃描完成", 1.0);
         return plan;
+    }
+
+    public static bool IsLazerSetPresentInStable(
+        int lazerOnlineSetId,
+        IEnumerable<string> lazerMd5Hashes,
+        HashSet<int> stableOnlineSetIds,
+        HashSet<string> stableMd5Set)
+    {
+        if (lazerOnlineSetId > 0 && stableOnlineSetIds.Contains(lazerOnlineSetId))
+            return true;
+        return lazerMd5Hashes.Any(h => stableMd5Set.Contains(h));
+    }
+
+    public static bool IsStableFolderPresentInLazer(
+        IEnumerable<int> stableOnlineSetIds,
+        IEnumerable<string> stableMd5Hashes,
+        HashSet<int> lazerOnlineSetIds,
+        HashSet<string> lazerMd5Set)
+    {
+        if (stableOnlineSetIds.Any(id => id > 0 && lazerOnlineSetIds.Contains(id)))
+            return true;
+        return stableMd5Hashes.Any(h => lazerMd5Set.Contains(h));
     }
 
     public static (

@@ -35,7 +35,7 @@
 2. 略過以下項目：
    - `Protected == true`（Lazer 內建教學／介紹譜面）。
    - 無有效難度 MD5 或無關聯檔案的譜面集。
-   - 譜面集內**任一**難度 MD5 已存在於 Stable `osu!.db`（視為該譜面集已存在）。
+   - 譜面集內**任一**難度 MD5 或正數 `OnlineID`（`BeatmapSetID > 0`）已存在於 Stable `osu!.db`（視為該譜面集已存在，避免同譜面集多版本重複建立資料夾）。
    - `SyncState.LazerSetToStableFolder` 已有該 `BeatmapSet.ID` 紀錄且對應的 `Songs\<folder 或 .osz>` 仍存在（避免尚未在 Stable 按 `F5` 或啟動自動解壓前重複輸出）。
 3. 目標名稱：
    - 前綴：`OnlineID > 0` 使用 `OnlineID`，否則使用 `lazer_<Guid前8碼>`。
@@ -49,7 +49,7 @@
 ### 3.2 譜面：Stable → Lazer（`.osz` 打包與匯入）
 
 1. 將 `osu!.db` 紀錄依 `FolderName`（忽略大小寫）分組，略過實體目錄不存在或無有效 MD5 的分組。
-2. 僅當該資料夾內**所有**難度 MD5 皆不存在於 Lazer `AllBeatmapMd5` 時，排入 `StableFoldersToPackForLazer`。
+2. 僅當該資料夾內**所有**難度 MD5 與正數 `BeatmapSetId`（`> 0`）皆不存在於 Lazer（且尚未於本批次排入相同 `BeatmapSetId`）時，排入 `StableFoldersToPackForLazer`（避免 Stable 內同時存在同 `OnlineID` 的新舊兩版資料夾時，導致 Lazer 匯入互蓋的無限迴圈；未上傳自製圖 `BeatmapSetId <= 0` 仍純以 MD5 比對）。
 3. 執行階段僅在 `stageForLazer == true`（即 `--launch lazer` 或 `--sync`）時執行打包；`--launch stable` 會略過打包以避免無謂磁碟 I/O：
    - 先清理 `StagingDir` 內既有 `*.osz`。
    - 檔名經 `SanitizeFileName(folderName, maxLength: 100)` 清理，衝突時遞增 `_1`、`_2` ...。

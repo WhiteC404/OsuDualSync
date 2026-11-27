@@ -2,14 +2,6 @@
 
 A safe, zero-redundancy bidirectional sync launcher between **osu!stable** and **osu!lazer** for Windows (NTFS), packaged as a single lightweight executable (`OsuDualSync.exe`) with a dark WPF GUI and native desktop shortcuts.
 
-## Highlights
-
-- **Single Executable, Zero Console Windows**: Download `OsuDualSync.exe` (~5.2 MB) and run it directly. No ugly `.bat` windows.
-- **Automatic Path Detection**: Automatically detects `osu!stable` via the Windows `osu://` protocol registry key and `osu!lazer` via `%APPDATA%\osu\storage.ini`, with a one-click folder picker fallback inside the UI.
-- **Native Desktop Shortcuts**: One-click button creates three Desktop shortcuts (`OsuDualSync`, `osu!stable`, and `osu!lazer`) using the official osu! icons. Clicking a game shortcut displays a compact dark progress card, syncs automatically, and launches the game.
-- **Per-Monitor V2 High-DPI Rendering**: Crisp native ClearType vector UI on 1080p, 1440p, 4K, and multi-monitor scaling setups.
-- **Database Safety First**: Never directly writes to `osu!.db`, `scores.db`, or Lazer's beatmap/score Realm tables. Enforces process-lock checks, automatic rotating backups, and Realm schema pre-flight validation before any write.
-
 ## What Gets Synced
 
 | Item | Direction | Method | Space & Safety Notes |

@@ -1,5 +1,5 @@
 ﻿param(
-    [switch]$FrameworkDependent
+    [switch]$SelfContained
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,32 +9,57 @@ try {
     dotnet test OsuDualSync.sln -c Release --nologo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $selfContained = if ($FrameworkDependent) { 'false' } else { 'true' }
-    $stageDir = Join-Path $root 'publish\single-file'
+    $publishDir = Join-Path $root 'publish'
     $releaseDir = Join-Path $root 'release'
-    if (Test-Path $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+    $stageDir = Join-Path $env:TEMP "OsuDualSync_SingleFileStage_$([guid]::NewGuid().ToString('N'))"
 
+    if (Test-Path $publishDir) { Remove-Item -LiteralPath $publishDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $publishDir, $releaseDir | Out-Null
+
+    # 1. Clean portable publish/ folder (framework-dependent, win-x64, no PDBs)
     dotnet publish src\OsuDualSync.Gui\OsuDualSync.Gui.csproj `
         -c Release -r win-x64 `
-        --self-contained $selfContained `
-        -p:PublishSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true `
-        -p:EnableCompressionInSingleFile=true `
+        --no-self-contained `
         -p:DebugType=None `
         -p:DebugSymbols=false `
-        -o $stageDir --nologo
+        -o $publishDir --nologo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $builtExe = Join-Path $stageDir 'OsuDualSyncLauncher.exe'
-    $targetName = if ($FrameworkDependent) { 'OsuDualSync-win-x64-net6.exe' } else { 'OsuDualSync.exe' }
-    $finalExe = Join-Path $releaseDir $targetName
-    Copy-Item -LiteralPath $builtExe -Destination $finalExe -Force
+    $zipPath = Join-Path $releaseDir 'OsuDualSync-win-x64.zip'
+    if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Compress-Archive -Path (Join-Path $publishDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
 
-    $sizeMB = [math]::Round((Get-Item $finalExe).Length / 1MB, 2)
-    Write-Host "`n單一執行檔發佈完成：" -ForegroundColor Green
-    Write-Host "  檔案：$finalExe ($sizeMB MB)" -ForegroundColor Cyan
-    Write-Host "  模式：$(if ($FrameworkDependent) { 'Framework-Dependent (需 .NET 6 Desktop Runtime)' } else { 'Self-Contained (獨立單檔，免裝 .NET，適合 GitHub Releases)' })" -ForegroundColor Gray
+    # 2. Single-file executable (lean ~5 MB by default; pass -SelfContained for standalone ~68 MB)
+    try {
+        $scFlag = if ($SelfContained) { 'true' } else { 'false' }
+        $compressFlag = if ($SelfContained) { 'true' } else { 'false' }
+
+        dotnet publish src\OsuDualSync.Gui\OsuDualSync.Gui.csproj `
+            -c Release -r win-x64 `
+            --self-contained $scFlag `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=$compressFlag `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o $stageDir --nologo
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $builtExe = Join-Path $stageDir 'OsuDualSyncLauncher.exe'
+        $exeName = if ($SelfContained) { 'OsuDualSync-win-x64-standalone.exe' } else { 'OsuDualSync.exe' }
+        $finalExe = Join-Path $releaseDir $exeName
+        Copy-Item -LiteralPath $builtExe -Destination $finalExe -Force
+    }
+    finally {
+        if (Test-Path $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host "`n發佈完成：" -ForegroundColor Green
+    Get-ChildItem $releaseDir -File | ForEach-Object {
+        $mb = [math]::Round($_.Length / 1MB, 2)
+        Write-Host "  $($_.FullName) ($mb MB)" -ForegroundColor Cyan
+    }
+    Write-Host "  乾淨目錄：$publishDir" -ForegroundColor Gray
 }
 finally {
     Pop-Location

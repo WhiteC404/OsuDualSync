@@ -1,10 +1,10 @@
 # OsuDualSync
 
-`osu!stable` 與 `osu!lazer` 雙向同步啟動器（Windows / NTFS），打包為**單一獨立可執行檔 `OsuDualSync.exe`**（內含執行環境、無需預裝 .NET、全程無黑框），以安全不破壞資料庫與極致省空間為核心設計。
+`osu!stable` 與 `osu!lazer` 雙向同步啟動器（Windows / NTFS），提供**精簡單檔 `OsuDualSync.exe`（約 5 MB）** 與 **便攜壓縮包 `OsuDualSync-win-x64.zip`（約 2 MB）**（全程無黑框），以安全不破壞資料庫與極致省空間為核心設計。
 
 ## 特色亮點
 
-* **單檔免安裝（GitHub Releases 開箱即用）**：下載單一 `OsuDualSync.exe` 即可直接雙擊使用，自動透過 Windows 登錄檔與 `%APPDATA%\osu\storage.ini` 偵測 `osu!stable` 與 `osu!lazer` 位置（亦可在介面一鍵手動指定）。
+* **精簡好發佈（GitHub Releases 開箱即用）**：預設產出僅約 5 MB 的單一 `OsuDualSync.exe` 與約 2 MB 的精簡壓縮包（需 [.NET 6 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/6.0)；另支援 `-SelfContained` 打包免裝 .NET 的獨立單檔），自動透過 Windows 登錄檔與 `%APPDATA%\osu\storage.ini` 偵測 `osu!stable` 與 `osu!lazer` 位置（亦可在介面一鍵手動指定）。
 * **深色無黑框 WPF 圖形介面 + 原版圖示桌面捷徑**：一鍵建立桌面 `OsuDualSync`、`osu!stable (同步啟動)`、`osu!lazer (同步啟動)` 三個捷徑；點擊原版圖示捷徑會以精簡浮動進度卡片完成同步並自動進入遊戲。
 * **原生高 DPI 清晰渲染**：啟用 `PerMonitorV2` DPI 感知與 ClearType 向量渲染，在 2K/4K 與多螢幕縮放下字體銳利。
 
@@ -44,11 +44,11 @@
 需求：`.NET 6 SDK`（Windows x64）。
 
 ```powershell
-# 1. 執行單元測試並打包獨立單檔 release\OsuDualSync.exe（免裝 .NET，可直接上傳 GitHub Releases）
+# 1. 執行單元測試、清理 publish/ 並產出精簡單檔 release\OsuDualSync.exe（~5 MB）與 release\OsuDualSync-win-x64.zip（~2 MB）
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1
 
-# （可選）若本機已安裝 .NET 6 Desktop Runtime，可加上 -FrameworkDependent 產出較小體積單檔
-powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1 -FrameworkDependent
+# （可選）打包免裝 .NET 6 Desktop Runtime 的獨立自包含單檔 release\OsuDualSync-win-x64-standalone.exe（~68 MB）
+powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1 -SelfContained
 
 # 2. 建立原版圖示桌面捷徑
 powershell -ExecutionPolicy Bypass -File .\scripts\Install-Shortcuts.ps1

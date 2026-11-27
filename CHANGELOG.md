@@ -4,8 +4,11 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-27
+
 ### Added
-- 支援打包為**單一獨立自包含執行檔 `release/OsuDualSync.exe`**（內嵌 .NET 6 Desktop Runtime、WPF 與 Realm 原生 `realm-wrappers.dll`，免裝 .NET，適合直接發佈至 GitHub Releases），並同時相容 GUI 主介面、`--launch` 精簡進度視窗與 `--dry-run` / `--test-realm-write-copy` 終端機參數。
+- 新增 MIT `LICENSE` 並將 `README.md` 重寫為完整英文說明文件。
+- 支援打包為**單一精簡執行檔 `release/OsuDualSync.exe`**（約 5.25 MB；另支援 `-SelfContained` 獨立自包含模式），同時相容 GUI 主介面、`--launch` 精簡進度視窗與 `--dry-run` / `--test-realm-write-copy` 終端機參數。
 - 移除 `SyncConfig.cs` 與 `Install-Shortcuts.ps1` 中寫死的本機路徑，改採 Windows `osu://` 登錄檔自動偵測 `osu!stable`、`storage.ini` 自動偵測 `osu!lazer` 與通用工作目錄解析；GUI 主介面新增「指定 Stable 路徑」按鈕。
 - 新增深色 WPF 圖形啟動器 `src/OsuDualSync.Gui`（發佈為 `publish/OsuDualSyncLauncher.exe`），全程無黑框終端機：
   - 主介面自動掃描差異、呈現四項同步指標卡片、提供即時設定與模式切換，以及可摺疊詳細預覽紀錄。

@@ -44,11 +44,11 @@ public partial class QuickLaunchWindow : Window
             var state = SyncState.Load(cfg.StateFile);
             var engine = new SyncEngine(cfg, _ => { }, ReportProgress);
 
-            await Task.Run(() =>
+            var plan = await Task.Run(() =>
             {
-                var plan = engine.Analyze(state);
+                var p = engine.Analyze(state);
                 bool stageForLazer = _target == "lazer";
-                var queue = engine.Execute(plan, state, dryRun: false, stageForLazer: stageForLazer);
+                var queue = engine.Execute(p, state, dryRun: false, stageForLazer: stageForLazer);
 
                 if (_target == "stable")
                 {
@@ -56,15 +56,20 @@ public partial class QuickLaunchWindow : Window
                 }
                 else
                 {
-                    engine.LaunchLazer(queue, state, plan);
+                    engine.LaunchLazer(queue, state, p);
                 }
+
+                return p;
             });
 
             SplashProgressBar.Value = 1.0;
-            StatusText.Text = $"同步完成，已啟動 osu!{_target}！";
+            bool hasPendingNote = _target == "lazer" && (plan.SkippedReplaysWaitingForBeatmap > 0 || plan.SkippedReplaysUnverifiedSent > 0);
+            StatusText.Text = hasPendingNote
+                ? $"同步完成，已啟動 osu!{_target}！（另有 {plan.SkippedReplaysWaitingForBeatmap + plan.SkippedReplaysUnverifiedSent} 筆重播待處理）"
+                : $"同步完成，已啟動 osu!{_target}！";
             StatusText.Foreground = (Brush)FindResource("SuccessBrush");
 
-            await Task.Delay(700);
+            await Task.Delay(hasPendingNote ? 1200 : 700);
             Close();
         }
         catch (Exception ex)

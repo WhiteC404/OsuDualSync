@@ -33,6 +33,7 @@ public sealed class SyncConfig
     public int MaxBackupsToKeep { get; set; } = 5;
     public int MaxLazerCliBatchFiles { get; set; } = 40;
     public int LazerIpcWaitSeconds { get; set; } = 8;
+    public int MaxReplaySendAttempts { get; set; } = 2;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -266,9 +267,28 @@ public sealed class SyncState
 {
     public Dictionary<string, string> LazerSetToStableFolder { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> SentReplaySha256 { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, int> ReplaySendAttempts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public DateTimeOffset? LastSyncUtc { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
+    public int GetReplaySendAttempts(string sha256)
+    {
+        if (ReplaySendAttempts.TryGetValue(sha256, out int attempts))
+            return attempts;
+        return SentReplaySha256.Contains(sha256) ? 1 : 0;
+    }
+
+    public int ClearSentReplays()
+    {
+        var unique = new HashSet<string>(SentReplaySha256, StringComparer.OrdinalIgnoreCase);
+        foreach (var k in ReplaySendAttempts.Keys)
+            unique.Add(k);
+
+        SentReplaySha256.Clear();
+        ReplaySendAttempts.Clear();
+        return unique.Count;
+    }
 
     public static SyncState Load(string path)
     {
@@ -281,6 +301,8 @@ public sealed class SyncState
                 loaded.LazerSetToStableFolder ?? new(), StringComparer.OrdinalIgnoreCase);
             loaded.SentReplaySha256 = new HashSet<string>(
                 loaded.SentReplaySha256 ?? new(), StringComparer.OrdinalIgnoreCase);
+            loaded.ReplaySendAttempts = new Dictionary<string, int>(
+                loaded.ReplaySendAttempts ?? new(), StringComparer.OrdinalIgnoreCase);
             return loaded;
         }
         catch

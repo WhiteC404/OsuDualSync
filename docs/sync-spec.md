@@ -61,16 +61,19 @@
 2. 過濾規則：
    - `TotalScore <= 0`：略過。
    - **本機成績過濾**：當 `OnlySyncScoresInScoresDb == true` 且 `scores.db` 存在時，重播必須命中 `scores.db` 的 `ReplayMd5` 或 `(BeatmapMd5, TimestampTicks)`，否則計入 `SkippedReplaysNotInScoresDb`（藉此排除觀戰或外部下載重播）。
-   - **譜面存在檢查**：`BeatmapMd5` 必須已存在於 Lazer `AllBeatmapMd5`，否則計入 `SkippedReplaysWaitingForBeatmap`（待譜面先匯入 Lazer 後於下次同步自動補齊）。
-3. 四層去重（任一命中即計入 `SkippedReplaysAlreadyInLazer`）：
+   - **譜面存在檢查**：`BeatmapMd5` 必須已存在於 Lazer `AllBeatmapMd5`，**或**屬於本輪 `StableFoldersToPackForLazer` 即將打包匯入的譜面集（隨其 `.osz` 同批匯入）；兩者皆無時才計入 `SkippedReplaysWaitingForBeatmap`。
+3. 真實資料庫去重（任一命中即計入 `SkippedReplaysAlreadyInLazer`，並於非乾跑寫回狀態時自動清理其重試紀錄）：
    - 重播檔 SHA-256 已存在於任一 Lazer `Score.Files` 雜湊清單。
-   - 重播 `ReplayMd5` 已存在於 Lazer `Score.Hash`。
-   - 重播檔 SHA-256 已記錄於 `SyncState.SentReplaySha256`。
-   - **成績簽章比對**：同 `BeatmapMd5` 下存在 Lazer 成績同時滿足：
+   - 重播檔 SHA-256（或舊版 `ReplayMd5`）已存在於 Lazer `Score.Hash`。
+   - **成績簽章比對**：以 Lazer `Score.BeatmapInfo.MD5Hash`（32 碼 MD5，找不到時回退 `Score.BeatmapHash`）分組，同 `BeatmapMd5` 下存在 Lazer 成績同時滿足：
      - `LegacyTotalScore == rep.TotalScore || TotalScore == rep.TotalScore`
      - `MaxCombo == rep.MaxCombo`
      - `|ls.DateUtc - rep.TimestampUtc| <= 3.0 秒`
-4. 執行階段於 `stageForLazer == true` 時將待匯入 `.osr` 原檔路徑加入 `lazerImportQueue`；於 `LaunchLazer` 實際送出後將其 SHA-256 記入 `SyncState.SentReplaySha256`（可用 `--reset-sent-replays` 清除重算）。
+4. **未入庫自動重試與上限保護**：
+   - 若重播**未**在 `client.realm` 查到，改以 `SyncState.ReplaySendAttempts`（相容舊版 `SentReplaySha256` 視為 1 次）比對 `MaxReplaySendAttempts`（預設 `2`）：
+     - 未達上限時自動排入重試（`RetryingReplaysCount`），避免因 Lazer 冷啟動逾時或提早關閉視窗導致成績永久遺漏。
+     - 達到上限仍未出現在 `client.realm` 時，獨立計入 `SkippedReplaysUnverifiedSent`（不再誤報為「已存在於 Lazer」），並於乾跑摘要與 GUI 提供重設重試入口（`--reset-sent-replays` 或介面按鈕）。
+5. 執行階段於 `stageForLazer == true` 時將待匯入 `.osr` 原檔路徑加入 `lazerImportQueue`；於 `LaunchLazer` 實際分批送出後，僅針對未延後的重播遞增 `ReplaySendAttempts` 並記錄至 `StateFile`。
 
 ### 3.4 收藏夾：雙向聯集合併
 
@@ -91,9 +94,10 @@
 `SyncEngine.LaunchLazer` 透過 `ProcessStartInfo`（`UseShellExecute = false`，逐項加入 `ArgumentList`）啟動 `LazerExe`：
 
 - 若 `importFiles` 為空，直接以 `UseShellExecute = true` 啟動 `osu!lazer`。
-- 若有待匯入檔案，經 `SyncEngine.BuildCliBatches(importFiles, MaxLazerCliBatchFiles, maxChars: 16000)` 分批：
+- 若有待匯入檔案，先依新打包 `.osz` 與其相依 `.osr` 組成原子匯入群組，再經 `SyncEngine.BuildCliBatchesFromGroups(groups, MaxLazerCliBatchFiles, maxChars: 16000)` 分批：
   - 單批檔數上限：預設 `40`（`MaxLazerCliBatchFiles`）。
   - 單批命令列字元上限：`16,000`（每檔以 `path.Length + 3` 估算，低於 Windows `CreateProcess` 32,767 字元上限）。
+  - 每個 `.osz` 與其相依的 `.osr` 會保持在**同一批次**且 `.osz` 一律排於 `.osr` 之前（`osu!lazer` 會在同批次內先完成所有 `.osz` 匯入才開始匯入 `.osr`），避免跨 IPC 批次競態；若極端情況下單一新譜面集的重播數超過單批上限，超額部分會安全延後至下次啟動且不計入送出次數。
 - 第一批送出後等待 `LazerIpcWaitSeconds`（預設 `8` 秒）待 `osu!lazer` 完成啟動與 IPC 註冊；後續各批之間間隔 `2` 秒。
 
 ---
@@ -172,13 +176,15 @@
 | `MaxBackupsToKeep` | `int` | `5` | 保留最新備份份數 |
 | `MaxLazerCliBatchFiles` | `int` | `40` | Lazer CLI 單批最大檔案數 |
 | `LazerIpcWaitSeconds` | `int` | `8` | 啟動 Lazer 首尾批次間 IPC 等待秒數 |
+| `MaxReplaySendAttempts` | `int` | `2` | 未在 Lazer 查到的重播最多自動送出次數（超過後改列為未入庫提示，不再無限重送） |
 
 ### 6.3 狀態檔（`OsuDualSync_state.json`）
 
 | 欄位 | 型別 | 用途 |
 | :--- | :--- | :--- |
 | `LazerSetToStableFolder` | `Dictionary<string, string>` | 記錄已硬連結至 Stable 的 Lazer `BeatmapSet.ID` 與目標資料夾名稱 |
-| `SentReplaySha256` | `HashSet<string>` | 記錄已送交 Lazer 匯入的重播檔 SHA-256，防止重複傳送 |
+| `SentReplaySha256` | `HashSet<string>` | 記錄曾送交 Lazer 匯入的重播檔 SHA-256（向後相容欄位；已確認入庫的成績會自動清理） |
+| `ReplaySendAttempts` | `Dictionary<string, int>` | 記錄未確認入庫重播的已送出次數，用於自動重試與上限保護 |
 | `LastSyncUtc` | `DateTimeOffset?` | 最近一次儲存狀態的 UTC 時間 |
 
 ---
@@ -196,4 +202,4 @@
 - **不支援刪除同步**：在單邊刪除譜面或移出收藏夾後，另一邊保留的資料會於下次同步重新補回。
 - **不支援部分難度拆補**：譜面比對以「任一難度 MD5 重疊即視為該套譜面已存在」為準，不會針對同一譜面集補齊缺少的單一難度。
 - **Stable 需手動重新整理**：透過硬連結新增至 `Songs/` 的譜面，若開啟 Stable 後未立即出現在選歌清單，需於選歌畫面按 `F5` 重新整理資料庫。
-- **首次匯入重播的兩階段特性**：若某筆 Stable 重播對應的譜面尚未存在於 Lazer，該重播會先暫緩（`SkippedReplaysWaitingForBeatmap`），待譜面隨該次 `--launch lazer` 匯入後，於下次同步自動補匯重播。
+- **超大量單圖重播延後**：新譜面與其對應重播預設會在同一次 `--launch lazer` 同批匯入；僅在單一新譜面集的重播數超過單批上限（預設 39 筆）或找不到對應譜面時，超額重播會暫緩至下次啟動補齊。

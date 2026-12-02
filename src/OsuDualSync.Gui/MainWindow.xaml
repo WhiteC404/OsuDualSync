@@ -210,6 +210,7 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
@@ -219,8 +220,10 @@
                             <Button x:Name="SyncOnlyBtn" Grid.Column="1" Content="僅執行同步"
                                     Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="SyncOnlyBtn_Click"/>
                             <Button x:Name="PickStablePathBtn" Grid.Column="2" Content="指定 Stable 路徑"
-                                    Style="{StaticResource SubtleButtonStyle}" Click="PickStablePathBtn_Click"/>
-                            <Button x:Name="ToggleLogBtn" Grid.Column="4" Content="▾ 展開詳細預覽 / 紀錄"
+                                    Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="PickStablePathBtn_Click"/>
+                            <Button x:Name="RetryUnverifiedScoresBtn" Grid.Column="3" Content="↻ 重試未入庫成績"
+                                    Style="{StaticResource SubtleButtonStyle}" Visibility="Collapsed" Click="RetryUnverifiedScoresBtn_Click"/>
+                            <Button x:Name="ToggleLogBtn" Grid.Column="5" Content="▾ 展開詳細預覽 / 紀錄"
                                     Style="{StaticResource SubtleButtonStyle}" Click="ToggleLogBtn_Click"/>
                         </Grid>
                     </StackPanel>

@@ -79,6 +79,7 @@ public partial class MainWindow : Window
         LaunchLazerBtn.IsEnabled = !busy;
         RefreshBtn.IsEnabled = !busy;
         SyncOnlyBtn.IsEnabled = !busy;
+        RetryUnverifiedScoresBtn.IsEnabled = !busy;
         ModeHardlinkRadio.IsEnabled = !busy;
         ModeOszRadio.IsEnabled = !busy;
         ChkL2S.IsEnabled = !busy;
@@ -169,9 +170,20 @@ public partial class MainWindow : Window
         MetricL2SCount.Text = $"{plan.LazerSetsToHardlinkToStable.Count} 套";
         MetricS2LCount.Text = $"{plan.StableFoldersToPackForLazer.Count} 套";
         MetricScoresCount.Text = $"{plan.StableReplaysToImportToLazer.Count} 筆";
-        MetricScoresNote.Text = plan.SkippedReplaysWaitingForBeatmap > 0
-            ? $"另有 {plan.SkippedReplaysWaitingForBeatmap} 筆待譜面"
-            : ".osr 重播匯入";
+        if (plan.SkippedReplaysUnverifiedSent > 0)
+            MetricScoresNote.Text = $"另有 {plan.SkippedReplaysUnverifiedSent} 筆未入庫（可重試）";
+        else if (plan.ReplaysPairedWithNewBeatmaps > 0)
+            MetricScoresNote.Text = $"含 {plan.ReplaysPairedWithNewBeatmaps} 筆隨新譜面同批匯入";
+        else if (plan.RetryingReplaysCount > 0)
+            MetricScoresNote.Text = $"含 {plan.RetryingReplaysCount} 筆自動重試";
+        else if (plan.SkippedReplaysWaitingForBeatmap > 0)
+            MetricScoresNote.Text = $"另有 {plan.SkippedReplaysWaitingForBeatmap} 筆待譜面";
+        else
+            MetricScoresNote.Text = ".osr 重播匯入";
+
+        RetryUnverifiedScoresBtn.Visibility = plan.SkippedReplaysUnverifiedSent > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         int totalColAdds = plan.CollectionHashesAddedToStable + plan.CollectionHashesAddedToLazer;
         MetricColCount.Text = totalColAdds > 0 ? $"+{totalColAdds} 首" : "已同步";
@@ -317,6 +329,24 @@ public partial class MainWindow : Window
     private void ToggleLogBtn_Click(object sender, RoutedEventArgs e)
     {
         SetLogPanelVisible(LogPanel.Visibility != Visibility.Visible);
+    }
+
+    private async void RetryUnverifiedScoresBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy) return;
+        try
+        {
+            var state = SyncState.Load(_cfg.StateFile);
+            int cleared = state.ClearSentReplays();
+            state.Save(_cfg.StateFile);
+            AppendLog($"[狀態] 已清除 {cleared} 筆送出紀錄，重新掃描本機重播...");
+            await RunAnalyzeAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"重設送出紀錄失敗：{ex.Message}";
+            StatusText.Foreground = (Brush)FindResource("DangerBrush");
+        }
     }
 
     private async void PickStablePathBtn_Click(object sender, RoutedEventArgs e)

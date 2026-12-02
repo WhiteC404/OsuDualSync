@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- 修正 Stable 新譜面與其本機成績被迫拆成兩次啟動才同步的問題：將本輪待匯入 `.osz` 與其相依 `.osr` 組成原子批次（同批內 `.osz` 一律排在 `.osr` 之前），首次啟動 Lazer 即可一次匯入新圖與對應成績；若單一譜面集重播數超過單批上限則安全延後超額部分。
+- 修正 `LazerDb.ReadSnapshot` 讀取 `Score.BeatmapHash`（SHA-256）而非 `Score.BeatmapInfo.MD5Hash`（MD5），以及 `Score.Hash` 未比對 `.osr` SHA-256 導致兩層成績去重失效的問題。
+- 改善 `SentReplaySha256` 過早永久將未入庫重播誤判為「已存在於 Lazer」的問題：新增 `ReplaySendAttempts` 與 `MaxReplaySendAttempts`（預設 2 次）自動重試機制、自動清理已確認入庫的紀錄，並於 CLI 摘要與 GUI 新增未入庫提示與「重試未入庫成績」按鈕（精簡啟動視窗亦於有待處理重播時顯示提示）。
+
 ### Changed
 - 將解決方案目標框架自 `.NET 6`（`net6.0` / `net6.0-windows`）升級至長期支援版本 `.NET 10`（`net10.0` / `net10.0-windows`），並同步更新發佈與建置文件。
 

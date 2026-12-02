@@ -47,8 +47,7 @@ try
 {
     if (resetSentReplays)
     {
-        int count = state.SentReplaySha256.Count;
-        state.SentReplaySha256.Clear();
+        int count = state.ClearSentReplays();
         state.Save(cfg.StateFile);
         Console.WriteLine($"[狀態] 已清除 {count} 筆已送出重播紀錄，下次同步時會重新比對所有本機重播。");
         if (!dryRun && !syncOnly && launchTarget == null && !testRealmWriteCopy)

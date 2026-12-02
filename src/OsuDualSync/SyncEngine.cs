@@ -3,14 +3,31 @@ using System.IO.Compression;
 
 namespace OsuDualSync;
 
+public sealed record StableFolderToPack(
+    string FolderName,
+    string FullPath,
+    int DiffCount,
+    List<string> BeatmapMd5Hashes);
+
+public sealed record LazerImportGroup(
+    string? BeatmapOszPath,
+    List<string> ReplayPaths);
+
 public sealed class SyncPlan
 {
     public List<LazerBeatmapSetInfo> LazerSetsToHardlinkToStable { get; } = new();
-    public List<(string FolderName, string FullPath, int DiffCount)> StableFoldersToPackForLazer { get; } = new();
+    public List<StableFolderToPack> StableFoldersToPackForLazer { get; } = new();
     public List<StableReplayHeader> StableReplaysToImportToLazer { get; } = new();
     public int SkippedReplaysWaitingForBeatmap { get; set; }
     public int SkippedReplaysNotInScoresDb { get; set; }
     public int SkippedReplaysAlreadyInLazer { get; set; }
+    public int SkippedReplaysUnverifiedSent { get; set; }
+    public int RetryingReplaysCount { get; set; }
+    public int ReplaysPairedWithNewBeatmaps { get; set; }
+    public HashSet<string> VerifiedReplaySha256InLazer { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<StableReplayHeader> UnverifiedSentReplays { get; } = new();
+    public Dictionary<string, List<StableReplayHeader>> ReplaysByQueuedFolder { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> PackedFolderOszPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public int StableCollectionVersion { get; set; }
     public Dictionary<string, HashSet<string>> MergedCollections { get; } = new(StringComparer.Ordinal);
@@ -134,6 +151,7 @@ public sealed class SyncEngine
         }
 
         // 2. Stable -> Lazer beatmaps (.osz staging)
+        var queuedMd5ToFolder = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (_cfg.SyncBeatmapsStableToLazer)
         {
             var stableGroups = stableMaps
@@ -146,7 +164,7 @@ public sealed class SyncEngine
                 var fullFolder = Path.Combine(songsDir, grp.Key);
                 if (!Directory.Exists(fullFolder)) continue;
 
-                var hashes = grp.Select(g => g.Md5Hash).Where(h => !string.IsNullOrEmpty(h)).Distinct().ToList();
+                var hashes = grp.Select(g => g.Md5Hash).Where(h => !string.IsNullOrEmpty(h)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 if (hashes.Count == 0) continue;
 
                 var setIds = grp.Select(g => g.BeatmapSetId).Where(id => id > 0).Distinct().ToList();
@@ -158,7 +176,9 @@ public sealed class SyncEngine
                     continue;
 
                 foreach (var id in setIds) queuedOnlineSetIds.Add(id);
-                plan.StableFoldersToPackForLazer.Add((grp.Key, fullFolder, hashes.Count));
+                plan.StableFoldersToPackForLazer.Add(new StableFolderToPack(grp.Key, fullFolder, hashes.Count, hashes));
+                foreach (var h in hashes)
+                    queuedMd5ToFolder.TryAdd(h, grp.Key);
             }
         }
 
@@ -193,6 +213,8 @@ public sealed class SyncEngine
                 .GroupBy(s => s.BeatmapMd5, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
+            int maxSendAttempts = Math.Max(1, _cfg.MaxReplaySendAttempts);
+
             foreach (var rep in stableReplays)
             {
                 if (rep.TotalScore <= 0) continue;
@@ -208,44 +230,50 @@ public sealed class SyncEngine
                     }
                 }
 
-                // Only import replays whose beatmap already exists in lazer (avoids failed/orphan imports)
-                if (!lazer.AllBeatmapMd5.Contains(rep.BeatmapMd5))
+                // Import replays whose beatmap already exists in lazer OR is queued for .osz import in this same run
+                bool beatmapInLazer = lazer.AllBeatmapMd5.Contains(rep.BeatmapMd5);
+                string? pairedFolder = (!beatmapInLazer && queuedMd5ToFolder.TryGetValue(rep.BeatmapMd5, out var folderKey))
+                    ? folderKey
+                    : null;
+
+                if (!beatmapInLazer && pairedFolder == null)
                 {
                     plan.SkippedReplaysWaitingForBeatmap++;
                     continue;
                 }
 
-                // Check deduplication: SHA256 file hash, replay MD5 hash, previously sent, or score signature match
-                if (lazerFileHashes.Contains(rep.Sha256)
-                    || (!string.IsNullOrEmpty(rep.ReplayMd5) && lazerScoreHashes.Contains(rep.ReplayMd5))
-                    || state.SentReplaySha256.Contains(rep.Sha256))
+                // Check real database deduplication first: file SHA-256, Score.Hash (SHA-256 or MD5), or score signature match
+                if (IsReplayPresentInLazer(rep, lazerFileHashes, lazerScoreHashes, lazerScoresByMap))
                 {
                     plan.SkippedReplaysAlreadyInLazer++;
+                    plan.VerifiedReplaySha256InLazer.Add(rep.Sha256);
                     continue;
                 }
 
-                bool matchedBySignature = false;
-                if (lazerScoresByMap.TryGetValue(rep.BeatmapMd5, out var existingScores))
+                // Not found in client.realm: allow automatic retry up to MaxReplaySendAttempts instead of permanently masking failures
+                int prevAttempts = state.GetReplaySendAttempts(rep.Sha256);
+                if (prevAttempts >= maxSendAttempts)
                 {
-                    foreach (var ls in existingScores)
-                    {
-                        bool scoreMatch = ls.LegacyTotalScore == rep.TotalScore || ls.TotalScore == rep.TotalScore;
-                        bool comboMatch = ls.MaxCombo == rep.MaxCombo;
-                        bool dateMatch = Math.Abs((ls.DateUtc - rep.TimestampUtc).TotalSeconds) <= 3.0;
-                        if (scoreMatch && comboMatch && dateMatch)
-                        {
-                            matchedBySignature = true;
-                            break;
-                        }
-                    }
-                }
-                if (matchedBySignature)
-                {
-                    plan.SkippedReplaysAlreadyInLazer++;
+                    plan.SkippedReplaysUnverifiedSent++;
+                    plan.UnverifiedSentReplays.Add(rep);
                     continue;
+                }
+                if (prevAttempts > 0)
+                {
+                    plan.RetryingReplaysCount++;
                 }
 
                 plan.StableReplaysToImportToLazer.Add(rep);
+                if (pairedFolder != null)
+                {
+                    plan.ReplaysPairedWithNewBeatmaps++;
+                    if (!plan.ReplaysByQueuedFolder.TryGetValue(pairedFolder, out var pairedList))
+                    {
+                        pairedList = new List<StableReplayHeader>();
+                        plan.ReplaysByQueuedFolder[pairedFolder] = pairedList;
+                    }
+                    pairedList.Add(rep);
+                }
             }
         }
 
@@ -285,6 +313,34 @@ public sealed class SyncEngine
 
         ReportProgress("掃描完成", 1.0);
         return plan;
+    }
+
+    public static bool IsReplayPresentInLazer(
+        StableReplayHeader rep,
+        HashSet<string> lazerFileHashes,
+        HashSet<string> lazerScoreHashes,
+        Dictionary<string, List<LazerScoreInfo>> lazerScoresByMap)
+    {
+        if (lazerFileHashes.Contains(rep.Sha256)
+            || lazerScoreHashes.Contains(rep.Sha256)
+            || (!string.IsNullOrEmpty(rep.ReplayMd5) && lazerScoreHashes.Contains(rep.ReplayMd5)))
+        {
+            return true;
+        }
+
+        if (lazerScoresByMap.TryGetValue(rep.BeatmapMd5, out var existingScores))
+        {
+            foreach (var ls in existingScores)
+            {
+                bool scoreMatch = ls.LegacyTotalScore == rep.TotalScore || ls.TotalScore == rep.TotalScore;
+                bool comboMatch = ls.MaxCombo == rep.MaxCombo;
+                bool dateMatch = Math.Abs((ls.DateUtc - rep.TimestampUtc).TotalSeconds) <= 3.0;
+                if (scoreMatch && comboMatch && dateMatch)
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     public static bool IsLazerSetPresentInStable(
@@ -365,10 +421,16 @@ public sealed class SyncEngine
         Log($"  2. 譜面 Stable -> Lazer  (.osz 匯入)   : {plan.StableFoldersToPackForLazer.Count} 套");
 
         var replayNotes = new List<string>();
+        if (plan.ReplaysPairedWithNewBeatmaps > 0)
+            replayNotes.Add($"其中 {plan.ReplaysPairedWithNewBeatmaps} 筆將隨本輪新譜面同批匯入");
+        if (plan.RetryingReplaysCount > 0)
+            replayNotes.Add($"其中 {plan.RetryingReplaysCount} 筆為前次未入庫自動重試");
         if (plan.SkippedReplaysAlreadyInLazer > 0)
             replayNotes.Add($"已存在於 Lazer {plan.SkippedReplaysAlreadyInLazer} 筆");
+        if (plan.SkippedReplaysUnverifiedSent > 0)
+            replayNotes.Add($"另有 {plan.SkippedReplaysUnverifiedSent} 筆曾多次送出但未在 Lazer 查到（可用 --reset-sent-replays 重試）");
         if (plan.SkippedReplaysWaitingForBeatmap > 0)
-            replayNotes.Add($"另有 {plan.SkippedReplaysWaitingForBeatmap} 筆待對應譜面先匯入 lazer 後下次自動補齊");
+            replayNotes.Add($"另有 {plan.SkippedReplaysWaitingForBeatmap} 筆找不到對應譜面暫緩");
         if (plan.SkippedReplaysNotInScoresDb > 0)
             replayNotes.Add($"已過濾 {plan.SkippedReplaysNotInScoresDb} 個非 scores.db 本機成績的重播檔");
 
@@ -402,6 +464,12 @@ public sealed class SyncEngine
             {
                 Log("\n  [預覽] Stable -> Lazer 前 10 筆重播：");
                 foreach (var r in plan.StableReplaysToImportToLazer.Take(10))
+                    Log($"    - {Path.GetFileName(r.FilePath)} [{r.PlayerName}] (Score={r.TotalScore}, Combo={r.MaxCombo}, Date={r.TimestampUtc:yyyy-MM-dd})");
+            }
+            if (plan.UnverifiedSentReplays.Count > 0)
+            {
+                Log("\n  [注意] 曾送出但未在 Lazer 查到的前 10 筆重播（已達自動重試上限）：");
+                foreach (var r in plan.UnverifiedSentReplays.Take(10))
                     Log($"    - {Path.GetFileName(r.FilePath)} [{r.PlayerName}] (Score={r.TotalScore}, Combo={r.MaxCombo}, Date={r.TimestampUtc:yyyy-MM-dd})");
             }
             if (plan.CollectionDiffNotes.Count > 0)
@@ -515,10 +583,10 @@ public sealed class SyncEngine
 
                 for (int i = 0; i < total; i++)
                 {
-                    var (folderName, fullPath, _) = plan.StableFoldersToPackForLazer[i];
+                    var folder = plan.StableFoldersToPackForLazer[i];
                     ReportProgress($"正在打包 Lazer 匯入譜面 ({i + 1}/{total})...", 0.55 + 0.20 * (i + 1) / total);
 
-                    string baseZip = HardlinkHelper.SanitizeFileName(folderName, 100);
+                    string baseZip = HardlinkHelper.SanitizeFileName(folder.FolderName, 100);
                     string oszPath = Path.Combine(_cfg.StagingDir, baseZip + ".osz");
                     int suffix = 1;
                     while (File.Exists(oszPath))
@@ -526,7 +594,8 @@ public sealed class SyncEngine
                         oszPath = Path.Combine(_cfg.StagingDir, $"{baseZip}_{suffix++}.osz");
                     }
 
-                    ZipFile.CreateFromDirectory(fullPath, oszPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
+                    ZipFile.CreateFromDirectory(folder.FullPath, oszPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
+                    plan.PackedFolderOszPaths[folder.FolderName] = oszPath;
                     lazerImportQueue.Add(oszPath);
                 }
                 Log($"       已打包 {lazerImportQueue.Count} 個 .osz 至 {_cfg.StagingDir}");
@@ -558,6 +627,13 @@ public sealed class SyncEngine
             string realmPath = Path.Combine(_cfg.LazerDataDir, "client.realm");
             var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, plan.MergedCollections);
             Log($"[執行] 已安全寫入 Lazer client.realm 收藏夾（+{addedCols} 資料夾, +{addedHashes} 首）。");
+        }
+
+        // Prune retry tracking for replays that are now verified present in client.realm
+        foreach (var verifiedSha in plan.VerifiedReplaySha256InLazer)
+        {
+            state.SentReplaySha256.Remove(verifiedSha);
+            state.ReplaySendAttempts.Remove(verifiedSha);
         }
 
         state.Save(_cfg.StateFile);
@@ -660,9 +736,13 @@ public sealed class SyncEngine
             return;
         }
 
-        // Split into safe CLI batches (<16,000 chars and <= MaxLazerCliBatchFiles per batch)
-        var batches = BuildCliBatches(importFiles, _cfg.MaxLazerCliBatchFiles, 16000);
-        Log($"       將分 {batches.Count} 批把 {importFiles.Count} 個檔案傳遞給 osu!lazer 自動匯入...");
+        // Build atomic import groups so each newly packed .osz stays in the exact same CLI batch as its dependent .osr replays
+        var groups = BuildImportGroups(importFiles, plan);
+        var (batches, deferredReplays) = BuildCliBatchesFromGroups(groups, _cfg.MaxLazerCliBatchFiles, 16000);
+        int queuedFilesCount = batches.Sum(b => b.Count);
+        Log($"       將分 {batches.Count} 批把 {queuedFilesCount} 個檔案傳遞給 osu!lazer 自動匯入...");
+        if (deferredReplays.Count > 0)
+            Log($"       [提示] 另有 {deferredReplays.Count} 筆重播因單一譜面集重播過多超過單批上限，已自動延後至下次啟動匯入。");
 
         for (int i = 0; i < batches.Count; i++)
         {
@@ -686,10 +766,136 @@ public sealed class SyncEngine
             }
         }
 
-        // Mark replays as sent so repeated launches don't keep resending failed/duplicate replays
+        // Increment attempt count for replays actually sent; next run verifies against client.realm and auto-retries up to MaxReplaySendAttempts
+        var deferredPathSet = new HashSet<string>(deferredReplays, StringComparer.OrdinalIgnoreCase);
         foreach (var rep in plan.StableReplaysToImportToLazer)
+        {
+            if (deferredPathSet.Contains(rep.FilePath)) continue;
+            state.ReplaySendAttempts[rep.Sha256] = state.GetReplaySendAttempts(rep.Sha256) + 1;
             state.SentReplaySha256.Add(rep.Sha256);
+        }
         state.Save(_cfg.StateFile);
+    }
+
+    private static List<LazerImportGroup> BuildImportGroups(List<string> importFiles, SyncPlan plan)
+    {
+        var groups = new List<LazerImportGroup>();
+        var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (folderName, oszPath) in plan.PackedFolderOszPaths)
+        {
+            var depReplays = new List<string>();
+            if (plan.ReplaysByQueuedFolder.TryGetValue(folderName, out var reps))
+            {
+                foreach (var r in reps)
+                {
+                    if (covered.Add(r.FilePath))
+                        depReplays.Add(r.FilePath);
+                }
+            }
+            covered.Add(oszPath);
+            groups.Add(new LazerImportGroup(oszPath, depReplays));
+        }
+
+        foreach (var file in importFiles)
+        {
+            if (!covered.Add(file)) continue;
+            if (file.EndsWith(".osz", StringComparison.OrdinalIgnoreCase))
+                groups.Add(new LazerImportGroup(file, new List<string>()));
+            else
+                groups.Add(new LazerImportGroup(null, new List<string> { file }));
+        }
+
+        return groups;
+    }
+
+    public static (List<List<string>> Batches, List<string> DeferredReplayPaths) BuildCliBatchesFromGroups(
+        List<LazerImportGroup> groups,
+        int maxCount,
+        int maxChars)
+    {
+        var batches = new List<List<string>>();
+        var deferredReplays = new List<string>();
+        var batchOsz = new List<string>();
+        var batchOsr = new List<string>();
+        int charLen = 0;
+
+        void FlushBatch()
+        {
+            if (batchOsz.Count == 0 && batchOsr.Count == 0) return;
+            var combined = new List<string>(batchOsz.Count + batchOsr.Count);
+            combined.AddRange(batchOsz);
+            combined.AddRange(batchOsr);
+            batches.Add(combined);
+            batchOsz.Clear();
+            batchOsr.Clear();
+            charLen = 0;
+        }
+
+        foreach (var group in groups)
+        {
+            if (!string.IsNullOrEmpty(group.BeatmapOszPath))
+            {
+                string osz = group.BeatmapOszPath;
+                int oszChars = osz.Length + 3;
+                int groupCount = 1 + group.ReplayPaths.Count;
+                int groupChars = oszChars + group.ReplayPaths.Sum(r => r.Length + 3);
+
+                if (groupCount <= maxCount && groupChars <= maxChars)
+                {
+                    int currentCount = batchOsz.Count + batchOsr.Count;
+                    if (currentCount > 0 && (currentCount + groupCount > maxCount || charLen + groupChars > maxChars))
+                    {
+                        FlushBatch();
+                    }
+
+                    batchOsz.Add(osz);
+                    batchOsr.AddRange(group.ReplayPaths);
+                    charLen += groupChars;
+                }
+                else
+                {
+                    // Single beatmapset + replays exceeds one batch: keep as many replays with the .osz as fit, defer overflow safely
+                    FlushBatch();
+                    batchOsz.Add(osz);
+                    charLen = oszChars;
+
+                    foreach (var rep in group.ReplayPaths)
+                    {
+                        int repChars = rep.Length + 3;
+                        if (batchOsz.Count + batchOsr.Count + 1 <= maxCount && charLen + repChars <= maxChars)
+                        {
+                            batchOsr.Add(rep);
+                            charLen += repChars;
+                        }
+                        else
+                        {
+                            deferredReplays.Add(rep);
+                        }
+                    }
+
+                    FlushBatch();
+                }
+            }
+            else
+            {
+                foreach (var rep in group.ReplayPaths)
+                {
+                    int repChars = rep.Length + 3;
+                    int currentCount = batchOsz.Count + batchOsr.Count;
+                    if (currentCount > 0 && (currentCount + 1 > maxCount || charLen + repChars > maxChars))
+                    {
+                        FlushBatch();
+                    }
+
+                    batchOsr.Add(rep);
+                    charLen += repChars;
+                }
+            }
+        }
+
+        FlushBatch();
+        return (batches, deferredReplays);
     }
 
     public static List<List<string>> BuildCliBatches(List<string> files, int maxCount, int maxChars)

@@ -226,4 +226,118 @@ public sealed class SyncTests : IDisposable
         Assert.False(SyncEngine.IsLazerSetPresentInStable(
             -1, new[] { "446137db" }, new HashSet<int> { 1503327 }, new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
     }
+
+    [Fact]
+    public void IsReplayPresentInLazer_MatchesFileSha256ScoreHashSha256AndBeatmapMd5Signature()
+    {
+        var ts = new DateTimeOffset(2026, 11, 30, 9, 30, 0, TimeSpan.Zero);
+        var rep = new StableReplayHeader(
+            @"E:\osu!\Data\r\test.osr",
+            "aa11223344556677889900aabbccddeeff00112233445566778899aabbccddee",
+            0, 20261118,
+            "8b27b56e03fb615776d6df5eb43e1690",
+            "-White_C-",
+            "deadbeef0123456789abcdef01234567",
+            5750870, 507, 0, ts.UtcTicks, ts);
+
+        var emptySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var emptyMap = new Dictionary<string, List<LazerScoreInfo>>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Matches by Score.Files SHA-256
+        Assert.True(SyncEngine.IsReplayPresentInLazer(
+            rep,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rep.Sha256.ToUpperInvariant() },
+            emptySet,
+            emptyMap));
+
+        // 2. Matches by Score.Hash SHA-256 (even if Files is empty)
+        Assert.True(SyncEngine.IsReplayPresentInLazer(
+            rep,
+            emptySet,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rep.Sha256 },
+            emptyMap));
+
+        // 3. Matches by BeatmapInfo.MD5Hash + LegacyTotalScore + MaxCombo + Date signature (±3s)
+        var scoresByMap = new Dictionary<string, List<LazerScoreInfo>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [rep.BeatmapMd5] = new()
+            {
+                new LazerScoreInfo(rep.BeatmapMd5, "otherhash", ts.AddSeconds(2.5), 843594, 5750870, 507, new List<string>())
+            }
+        };
+        Assert.True(SyncEngine.IsReplayPresentInLazer(rep, emptySet, emptySet, scoresByMap));
+
+        // 4. Does not match when date/combo/score differ
+        var mismatchMap = new Dictionary<string, List<LazerScoreInfo>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [rep.BeatmapMd5] = new()
+            {
+                new LazerScoreInfo(rep.BeatmapMd5, "otherhash", ts.AddSeconds(10), 843594, 5750870, 507, new List<string>())
+            }
+        };
+        Assert.False(SyncEngine.IsReplayPresentInLazer(rep, emptySet, emptySet, mismatchMap));
+    }
+
+    [Fact]
+    public void BuildCliBatchesFromGroups_KeepsBeatmapWithDependentReplaysAndOrdersOszFirst()
+    {
+        var groups = new List<LazerImportGroup>
+        {
+            new(@"E:\staging\map1.osz", new List<string> { @"E:\r\m1_a.osr", @"E:\r\m1_b.osr" }),
+            new(@"E:\staging\map2.osz", new List<string> { @"E:\r\m2_a.osr", @"E:\r\m2_b.osr" }),
+            new(null, new List<string> { @"E:\r\indep_1.osr" }),
+        };
+
+        // maxCount=4 cannot hold both group1 (3 files) and group2 (3 files) in one batch,
+        // so group2 must stay intact in batch 2 instead of splitting its .osz and .osr across batches.
+        var (batches, deferred) = SyncEngine.BuildCliBatchesFromGroups(groups, maxCount: 4, maxChars: 16000);
+
+        Assert.Empty(deferred);
+        Assert.Equal(2, batches.Count);
+
+        // Batch 1: map1.osz + m1_a.osr + m1_b.osr (osz before osr)
+        Assert.Equal(new[] { @"E:\staging\map1.osz", @"E:\r\m1_a.osr", @"E:\r\m1_b.osr" }, batches[0]);
+
+        // Batch 2: map2.osz + m2_a.osr + m2_b.osr + indep_1.osr (osz before osr)
+        Assert.Equal(new[] { @"E:\staging\map2.osz", @"E:\r\m2_a.osr", @"E:\r\m2_b.osr", @"E:\r\indep_1.osr" }, batches[1]);
+    }
+
+    [Fact]
+    public void BuildCliBatchesFromGroups_DefersOverflowReplaysForOversizedSingleBeatmapGroup()
+    {
+        var groups = new List<LazerImportGroup>
+        {
+            new(@"E:\staging\huge.osz", new List<string>
+            {
+                @"E:\r\1.osr", @"E:\r\2.osr", @"E:\r\3.osr", @"E:\r\4.osr", @"E:\r\5.osr"
+            })
+        };
+
+        var (batches, deferred) = SyncEngine.BuildCliBatchesFromGroups(groups, maxCount: 4, maxChars: 16000);
+
+        Assert.Single(batches);
+        Assert.Equal(new[] { @"E:\staging\huge.osz", @"E:\r\1.osr", @"E:\r\2.osr", @"E:\r\3.osr" }, batches[0]);
+        Assert.Equal(new[] { @"E:\r\4.osr", @"E:\r\5.osr" }, deferred);
+    }
+
+    [Fact]
+    public void SyncState_TracksReplaySendAttemptsWithLegacyCompatibilityAndClear()
+    {
+        string statePath = Path.Combine(_tempDir, "state.json");
+        var state = new SyncState();
+        state.SentReplaySha256.Add("legacy_only_sha");
+        state.ReplaySendAttempts["retried_sha"] = 2;
+        state.SentReplaySha256.Add("retried_sha");
+        state.Save(statePath);
+
+        var loaded = SyncState.Load(statePath);
+        Assert.Equal(1, loaded.GetReplaySendAttempts("legacy_only_sha"));
+        Assert.Equal(2, loaded.GetReplaySendAttempts("retried_sha"));
+        Assert.Equal(0, loaded.GetReplaySendAttempts("never_sent_sha"));
+
+        int cleared = loaded.ClearSentReplays();
+        Assert.Equal(2, cleared);
+        Assert.Empty(loaded.SentReplaySha256);
+        Assert.Empty(loaded.ReplaySendAttempts);
+    }
 }

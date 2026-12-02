@@ -129,7 +129,10 @@ public static class LazerDb
             bool deletePending = sc.DeletePending;
             if (deletePending) continue;
 
-            string bmHash = ((string?)sc.BeatmapHash ?? string.Empty).Trim().ToLowerInvariant();
+            string? bmInfoMd5 = sc.BeatmapInfo?.MD5Hash;
+            string bmHash = (!string.IsNullOrWhiteSpace(bmInfoMd5)
+                ? bmInfoMd5
+                : (string?)sc.BeatmapHash ?? string.Empty).Trim().ToLowerInvariant();
             string scHash = ((string?)sc.Hash ?? string.Empty).Trim().ToLowerInvariant();
             DateTimeOffset date = sc.Date;
             long totalScore = (long)sc.TotalScore;

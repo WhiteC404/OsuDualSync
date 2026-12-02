@@ -112,8 +112,7 @@ public partial class App : Application
 
             if (resetSentReplays)
             {
-                int count = state.SentReplaySha256.Count;
-                state.SentReplaySha256.Clear();
+                int count = state.ClearSentReplays();
                 state.Save(cfg.StateFile);
                 Console.WriteLine($"[狀態] 已清除 {count} 筆已送出重播紀錄。");
                 if (!dryRun && !syncOnly && !testRealmWriteCopy)

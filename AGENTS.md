@@ -15,17 +15,18 @@ OsuDualSync/
 ├─ OsuDualSync.sln
 ├─ src/OsuDualSync/
 │  ├─ OsuDualSync.csproj   # 建置與套件設定（含 DisableFody=true）
-│  ├─ Program.cs           # CLI 參數解析、互動選單與 --test-realm-write-copy 驗證入口
-│  ├─ SyncConfig.cs        # config.json 載入、LazerToStableMode 設定、storage.ini 自動偵測與 SyncState 讀寫
-│  ├─ SyncEngine.cs        # 差異分析 (Analyze)、同步執行 (Execute)、.osz 匯出、備份與遊戲啟動
-│  ├─ StableDb.cs          # osu!.db / scores.db / collection.db / .osr 二進位讀寫
+│  ├─ CliOptions.cs        # 共用 CLI 參數解析、驗證與說明輸出（CLI 與 GUI 共用）
+│  ├─ Program.cs           # 獨立 CLI 入口與互動選單
+│  ├─ SyncConfig.cs        # config.json 載入、數值邊界限制、storage.ini 自動偵測與 SyncState 原子讀寫
+│  ├─ SyncEngine.cs        # 差異分析 (Analyze)、同步執行 (Execute)、.osz 匯出、備份、Realm 副本驗證與遊戲啟動
+│  ├─ StableDb.cs          # osu!.db / scores.db / collection.db / .osr 二進位讀寫與重播掃描快取
 │  ├─ LazerDb.cs           # client.realm 唯讀快照、Schema 探測與動態收藏夾寫入
-│  └─ HardlinkHelper.cs    # Win32 CreateHardLinkW 封裝、備援複製與檔名清理
-├─ src/OsuDualSync.Gui/    # 深色 WPF 圖形啟動器（OsuDualSyncLauncher.exe）與精簡進度視窗
+│  └─ HardlinkHelper.cs    # Win32 CreateHardLinkW 封裝、備援複製與檔名清理（含 Windows 保留名）
+├─ src/OsuDualSync.Gui/    # 深色 WPF 圖形啟動器（OsuDualSyncLauncher.exe / release\OsuDualSync.exe）與精簡進度視窗
 ├─ tests/OsuDualSync.Tests/
 │  └─ SyncTests.cs         # xUnit 單元測試
 ├─ scripts/
-│  ├─ Build-Publish.ps1    # 跑 Release 測試並發佈 GUI 與 CLI 至 publish/
+│  ├─ Build-Publish.ps1    # 編譯全方案、跑 Release 測試並發佈至 publish/ 與 release/
 │  ├─ Install-Shortcuts.ps1 # 於桌面建立帶原版圖示的 3 個無黑框捷徑
 │  ├─ DryRun.bat           # 預覽差異（唯讀）
 │  ├─ Launch-Stable.bat    # 同步並啟動 osu!stable
@@ -67,8 +68,9 @@ OsuDualSync/
 修改程式碼後，依影響範圍執行對應檢查：
 
 ```powershell
-# 1. 編譯並執行單元測試（每次改動必跑）
-dotnet test OsuDualSync.sln --nologo
+# 1. 編譯整個解決方案（含 GUI）並執行單元測試（每次改動必跑）
+dotnet build OsuDualSync.sln --nologo
+dotnet test OsuDualSync.sln --no-build --nologo
 
 # 2. 實機唯讀乾跑（本機存在 osu! 資料時執行，不修改任何檔案）
 dotnet run --project src\OsuDualSync\OsuDualSync.csproj -- --dry-run
@@ -76,7 +78,7 @@ dotnet run --project src\OsuDualSync\OsuDualSync.csproj -- --dry-run
 # 3. client.realm 暫存副本寫入驗證（修改 LazerDb、收藏夾邏輯或升級 Realm 套件時必跑）
 dotnet run --project src\OsuDualSync\OsuDualSync.csproj -- --test-realm-write-copy
 
-# 4. 發佈 Release 執行檔至 publish\OsuDualSync.exe（需要更新可執行檔時）
+# 4. 發佈框架相依版至 publish\OsuDualSyncLauncher.exe 並產出單一整合執行檔 release\OsuDualSync.exe
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1
 ```
 

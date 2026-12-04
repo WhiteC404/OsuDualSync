@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -42,6 +43,12 @@ public sealed record StableReplayHeader(
 
 public static class StableDb
 {
+    private sealed record ReplayCacheEntry(long Length, long LastWriteTicksUtc, StableReplayHeader? Header);
+
+    private static readonly ConcurrentDictionary<string, ReplayCacheEntry> ReplayCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ClearReplayCache() => ReplayCache.Clear();
+
     public static string ReadOsuString(BinaryReader br)
     {
         var indicator = br.ReadByte();
@@ -51,7 +58,11 @@ public static class StableDb
 
         int length = ReadUleb128(br);
         if (length == 0) return string.Empty;
-        var bytes = br.ReadBytes(length);
+        if (br.BaseStream.CanSeek && length > br.BaseStream.Length - br.BaseStream.Position)
+            throw new EndOfStreamException($"Unexpected end of stream while reading osu! string of length {length} at pos {br.BaseStream.Position}");
+
+        var bytes = new byte[length];
+        br.BaseStream.ReadExactly(bytes);
         return Encoding.UTF8.GetString(bytes);
     }
 
@@ -71,16 +82,20 @@ public static class StableDb
 
     private static int ReadUleb128(BinaryReader br)
     {
-        int result = 0;
+        uint result = 0;
         int shift = 0;
         while (true)
         {
             byte b = br.ReadByte();
-            result |= (b & 0x7F) << shift;
+            if (shift == 28 && (b & 0xF8) != 0)
+                throw new InvalidDataException($"ULEB128 integer overflow or exceeded 5 bytes at pos {br.BaseStream.Position - 1}");
+            result |= (uint)(b & 0x7F) << shift;
             if ((b & 0x80) == 0) break;
             shift += 7;
+            if (shift >= 35)
+                throw new InvalidDataException($"ULEB128 length exceeded 5 bytes at pos {br.BaseStream.Position}");
         }
-        return result;
+        return (int)result;
     }
 
     private static void WriteUleb128(BinaryWriter bw, int value)
@@ -98,6 +113,8 @@ public static class StableDb
     private static void SkipIntFloatOrDoublePairs(BinaryReader br)
     {
         int count = br.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException($"Negative star-rating pair count: {count}");
         for (int i = 0; i < count; i++)
         {
             byte t1 = br.ReadByte(); // 0x08 (int)
@@ -123,7 +140,10 @@ public static class StableDb
         _ = br.ReadInt64(); // unlock date
         string playerName = ReadOsuString(br);
         int numBeatmaps = br.ReadInt32();
+        if (numBeatmaps < 0)
+            throw new InvalidDataException($"Negative beatmap count: {numBeatmaps}");
 
+        Span<byte> skip4 = stackalloc byte[4];
         for (int i = 0; i < numBeatmaps; i++)
         {
             if (version < 20191106)
@@ -146,7 +166,7 @@ public static class StableDb
 
             if (version < 20140609)
             {
-                br.ReadBytes(4); // AR, CS, HP, OD as bytes
+                br.BaseStream.ReadExactly(skip4); // AR, CS, HP, OD as bytes
             }
             else
             {
@@ -171,13 +191,20 @@ public static class StableDb
             _ = br.ReadInt32(); // preview time
 
             int timingPoints = br.ReadInt32();
+            if (timingPoints < 0)
+                throw new InvalidDataException($"Negative timing point count: {timingPoints}");
             if (timingPoints > 0)
-                br.BaseStream.Seek(timingPoints * 17L, SeekOrigin.Current); // double(8)+double(8)+bool(1)
+            {
+                long skipBytes = timingPoints * 17L;
+                if (br.BaseStream.Position + skipBytes > br.BaseStream.Length)
+                    throw new EndOfStreamException("Unexpected end of stream while skipping timing points.");
+                br.BaseStream.Seek(skipBytes, SeekOrigin.Current); // double(8)+double(8)+bool(1)
+            }
 
             int beatmapId = br.ReadInt32();
             int beatmapSetId = br.ReadInt32();
             _ = br.ReadInt32(); // thread id
-            br.ReadBytes(4); // grades std/taiko/ctb/mania
+            br.BaseStream.ReadExactly(skip4); // grades std/taiko/ctb/mania
             _ = br.ReadInt16(); // local offset
             _ = br.ReadSingle(); // stack leniency
             byte mode = br.ReadByte();
@@ -216,11 +243,15 @@ public static class StableDb
 
         int version = br.ReadInt32();
         int beatmapCount = br.ReadInt32();
+        if (beatmapCount < 0)
+            throw new InvalidDataException($"Negative beatmap count in scores.db: {beatmapCount}");
 
         for (int i = 0; i < beatmapCount; i++)
         {
             string mapMd5 = ReadOsuString(br).Trim().ToLowerInvariant();
             int scoreCount = br.ReadInt32();
+            if (scoreCount < 0)
+                throw new InvalidDataException($"Negative score count in scores.db: {scoreCount}");
 
             for (int j = 0; j < scoreCount; j++)
             {
@@ -274,10 +305,14 @@ public static class StableDb
 
         int version = br.ReadInt32();
         int count = br.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException($"Negative collection count in collection.db: {count}");
         for (int i = 0; i < count; i++)
         {
             string name = ReadOsuString(br);
             int mapCount = br.ReadInt32();
+            if (mapCount < 0)
+                throw new InvalidDataException($"Negative map count in collection '{name}': {mapCount}");
             if (!result.TryGetValue(name, out var set))
             {
                 set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -321,17 +356,46 @@ public static class StableDb
         var results = new List<StableReplayHeader>();
         if (!Directory.Exists(dataRDir)) return results;
 
-        foreach (var file in Directory.EnumerateFiles(dataRDir, "*.osr", SearchOption.TopDirectoryOnly))
+        var dirInfo = new DirectoryInfo(dataRDir);
+        string fullDirPrefix = dirInfo.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                               + Path.DirectorySeparatorChar;
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var fi in dirInfo.EnumerateFiles("*.osr", SearchOption.TopDirectoryOnly))
         {
+            seenPaths.Add(fi.FullName);
             try
             {
-                var header = ReadOsrHeader(file);
+                long length = fi.Length;
+                long writeTicks = fi.LastWriteTimeUtc.Ticks;
+
+                if (ReplayCache.TryGetValue(fi.FullName, out var cached)
+                    && cached.Length == length
+                    && cached.LastWriteTicksUtc == writeTicks)
+                {
+                    if (cached.Header != null)
+                        results.Add(cached.Header);
+                    continue;
+                }
+
+                var header = ReadOsrHeader(fi.FullName);
+                ReplayCache[fi.FullName] = new ReplayCacheEntry(length, writeTicks, header);
                 if (header != null)
                     results.Add(header);
             }
             catch
             {
-                // Skip unreadable or truncated replay files safely
+                // Skip unreadable or truncated replay files safely and drop any stale cache entry
+                ReplayCache.TryRemove(fi.FullName, out _);
+            }
+        }
+
+        // Prune cache entries for .osr files deleted from this directory
+        foreach (var key in ReplayCache.Keys)
+        {
+            if (key.StartsWith(fullDirPrefix, StringComparison.OrdinalIgnoreCase) && !seenPaths.Contains(key))
+            {
+                ReplayCache.TryRemove(key, out _);
             }
         }
 
@@ -340,13 +404,10 @@ public static class StableDb
 
     public static StableReplayHeader? ReadOsrHeader(string path)
     {
-        var bytes = File.ReadAllBytes(path);
-        if (bytes.Length < 30) return null;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length < 30) return null;
 
-        string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-
-        using var ms = new MemoryStream(bytes, writable: false);
-        using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
+        using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
 
         byte mode = br.ReadByte();
         int gameVersion = br.ReadInt32();
@@ -367,6 +428,9 @@ public static class StableDb
         long ticks = br.ReadInt64();
 
         if (string.IsNullOrEmpty(beatmapMd5)) return null;
+
+        fs.Position = 0;
+        string sha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
 
         DateTimeOffset timestampUtc;
         try

@@ -6,7 +6,10 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    dotnet test OsuDualSync.sln -c Release --nologo
+    dotnet build OsuDualSync.sln -c Release --nologo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    dotnet test OsuDualSync.sln -c Release --no-build --nologo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $publishDir = Join-Path $root 'publish'

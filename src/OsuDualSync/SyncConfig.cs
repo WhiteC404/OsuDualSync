@@ -138,6 +138,42 @@ public sealed class SyncConfig
             StagingDir = Path.Combine(workBase, "OsuDualSync_Staging");
         if (string.IsNullOrWhiteSpace(StateFile))
             StateFile = Path.Combine(workBase, "OsuDualSync_state.json");
+
+        // 5. Clamp numeric settings to safe bounds
+        NormalizeValues();
+    }
+
+    public void NormalizeValues()
+    {
+        MaxBackupsToKeep = Math.Max(1, MaxBackupsToKeep);
+        MaxLazerCliBatchFiles = Math.Max(2, MaxLazerCliBatchFiles);
+        LazerIpcWaitSeconds = Math.Max(0, LazerIpcWaitSeconds);
+        MaxReplaySendAttempts = Math.Max(1, MaxReplaySendAttempts);
+    }
+
+    public SyncConfig Clone()
+    {
+        return new SyncConfig
+        {
+            StableDir = StableDir,
+            StableExe = StableExe,
+            LazerDataDir = LazerDataDir,
+            LazerExe = LazerExe,
+            BackupDir = BackupDir,
+            StagingDir = StagingDir,
+            StateFile = StateFile,
+            SyncBeatmapsLazerToStable = SyncBeatmapsLazerToStable,
+            LazerToStableMode = LazerToStableMode,
+            SyncBeatmapsStableToLazer = SyncBeatmapsStableToLazer,
+            SyncScoresStableToLazer = SyncScoresStableToLazer,
+            OnlySyncScoresInScoresDb = OnlySyncScoresInScoresDb,
+            SyncCollectionsLazerToStable = SyncCollectionsLazerToStable,
+            SyncCollectionsStableToLazer = SyncCollectionsStableToLazer,
+            MaxBackupsToKeep = MaxBackupsToKeep,
+            MaxLazerCliBatchFiles = MaxLazerCliBatchFiles,
+            LazerIpcWaitSeconds = LazerIpcWaitSeconds,
+            MaxReplaySendAttempts = MaxReplaySendAttempts,
+        };
     }
 
     public static string ResolveDefaultWorkBase(string lazerDataDir, string appData, string localAppData)
@@ -290,7 +326,7 @@ public sealed class SyncState
         return unique.Count;
     }
 
-    public static SyncState Load(string path)
+    public static SyncState Load(string path, Action<string>? onWarning = null)
     {
         if (!File.Exists(path)) return new SyncState();
         try
@@ -305,8 +341,12 @@ public sealed class SyncState
                 loaded.ReplaySendAttempts ?? new(), StringComparer.OrdinalIgnoreCase);
             return loaded;
         }
-        catch
+        catch (Exception ex)
         {
+            string corruptPath = path + ".corrupt";
+            try { File.Copy(path, corruptPath, overwrite: true); } catch { }
+            (onWarning ?? Console.Error.WriteLine)(
+                $"[警告] 狀態檔 {path} 損毀（{ex.Message}），已保留損毀副本於 {corruptPath} 並重設為空白狀態。");
             return new SyncState();
         }
     }
@@ -316,6 +356,8 @@ public sealed class SyncState
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         LastSyncUtc = DateTimeOffset.UtcNow;
-        File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOpts));
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOpts));
+        File.Move(tmp, path, overwrite: true);
     }
 }

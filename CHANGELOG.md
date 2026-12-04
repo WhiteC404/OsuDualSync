@@ -4,12 +4,26 @@
 
 ## [Unreleased]
 
+### Added
+- 新增共用 `CliOptions` 參數解析器與 `SyncEngine.RunRealmWriteCopyVerification`，統一 CLI 與單一整合執行檔（`OsuDualSync.exe`）的參數驗證與 `--test-realm-write-copy` 流程。
+- 擴充 `OsuDualSync.Tests` 單元測試，補齊 `StableDb.ReadOsuDb` 三版本格式分支、`ReadScoresDb` Target Practice 分支、`ReadOsrHeader`/快取、`LazerDb` 動態 Realm 讀寫與 `SyncEngine` 端對端流程驗證。
+
 ### Fixed
+- 修正單一整合執行檔（`App.xaml.cs`）在傳入無效／漏參數的 `--launch` 時靜默開啟 GUI、傳入 `--reset-sent-replays --launch lazer` 時忽略啟動目標，以及標準輸出重導向未沖洗的問題。
+- 修正 GUI 同步期間的並發與資料保護風險：`MainWindow.SetBusy` 補齊所有按鈕鎖定、傳遞設定快照複本給背景 `SyncEngine`、於 `MainWindow` / `QuickLaunchWindow` 攔截同步中關閉視窗、Lazer CLI 改為逐批即時落盤重播送出狀態，並將「收藏夾雙向」拆分為獨立的 `收藏夾 L→S` 與 `收藏夾 S→L` 核取方塊。
+- 修正 Lazer → Stable 全缺檔時仍產出空目錄／空 `.osz` 並寫入 `SyncState`、空備份目錄計入輪替擠掉舊備份，以及 `SyncConfig` 數值設定未做下限 Clamping 導致的異常或卡死問題。
+- 修正 `SyncEngine.IsOsuRunning` 未釋放原生 `Process` Handle 且漏檢自訂執行檔名的問題，改以 `Process.GetProcessesByName` 查詢並於 `finally` 釋放資源。
+- 修正 `SyncState.Save` 未使用 `.tmp` 原子替換的問題，並在 `SyncState.Load` 解析失敗時保留 `.corrupt` 副本與輸出警告。
+- 修正 `StableDb` 二進位讀取截斷與 ULEB128 溢位防護（改用 `ReadExactly` 與 5-byte 上限檢查），並將 `ScanReplays` 改為串流雜湊與檔案屬性快取以降低重複掃描 I/O。
+- 補齊 Stable → Lazer 譜面目錄路徑遍歷防護與 `HardlinkHelper.SanitizeFileName` Windows 保留裝置名稱（`CON`/`NUL`/`AUX`/`PRN`/`COM1`–`COM9`/`LPT1`–`LPT9`）前綴保護。
+- 修正 `OsuDualSync_Staging` 舊 `.osz` 暫存檔長期滯留問題：於任意非乾跑執行（含 `--launch stable`）與 GUI 啟動掃描確認未執行 `osu!` 時自動回收。
+- 修正 `scripts/Install-Shortcuts.ps1` 登錄檔路徑正規表示式以相容無雙引號路徑，並同步校正 `AGENTS.md` 與 `docs/sync-spec.md` 的發佈產物與 CLI 說明。
 - 修正 Stable 新譜面與其本機成績被迫拆成兩次啟動才同步的問題：將本輪待匯入 `.osz` 與其相依 `.osr` 組成原子批次（同批內 `.osz` 一律排在 `.osr` 之前），首次啟動 Lazer 即可一次匯入新圖與對應成績；若單一譜面集重播數超過單批上限則安全延後超額部分。
 - 修正 `LazerDb.ReadSnapshot` 讀取 `Score.BeatmapHash`（SHA-256）而非 `Score.BeatmapInfo.MD5Hash`（MD5），以及 `Score.Hash` 未比對 `.osr` SHA-256 導致兩層成績去重失效的問題。
 - 改善 `SentReplaySha256` 過早永久將未入庫重播誤判為「已存在於 Lazer」的問題：新增 `ReplaySendAttempts` 與 `MaxReplaySendAttempts`（預設 2 次）自動重試機制、自動清理已確認入庫的紀錄，並於 CLI 摘要與 GUI 新增未入庫提示與「重試未入庫成績」按鈕（精簡啟動視窗亦於有待處理重播時顯示提示）。
 
 ### Changed
+- 將測試專案套件升級至 `Microsoft.NET.Test.Sdk 18.12.0`、`xunit 2.9.3`、`xunit.runner.visualstudio 3.1.5`，並更新 `Build-Publish.ps1` 先編譯整個解決方案再以 `--no-build` 執行測試。
 - 將解決方案目標框架自 `.NET 6`（`net6.0` / `net6.0-windows`）升級至長期支援版本 `.NET 10`（`net10.0` / `net10.0-windows`），並同步更新發佈與建置文件。
 
 ## [0.2.0] - 2026-11-27

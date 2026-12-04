@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -16,6 +17,7 @@ public partial class MainWindow : Window
     private SyncConfig _cfg;
     private SyncPlan? _lastPlan;
     private bool _isBusy;
+    private bool _isSyncing;
     private bool _isLoadingUi;
 
     public MainWindow(string configPath)
@@ -25,7 +27,7 @@ public partial class MainWindow : Window
         _cfg = SyncConfig.LoadOrCreate(_configPath);
 
         BindConfigToUi();
-        Loaded += async (_, _) => await RunAnalyzeAsync();
+        Loaded += async (_, _) => await RunAnalyzeAsync(cleanOldStaging: true);
     }
 
     private void BindConfigToUi()
@@ -39,7 +41,8 @@ public partial class MainWindow : Window
             ChkL2S.IsChecked = _cfg.SyncBeatmapsLazerToStable;
             ChkS2L.IsChecked = _cfg.SyncBeatmapsStableToLazer;
             ChkScores.IsChecked = _cfg.SyncScoresStableToLazer;
-            ChkCollections.IsChecked = _cfg.SyncCollectionsLazerToStable || _cfg.SyncCollectionsStableToLazer;
+            ChkColL2S.IsChecked = _cfg.SyncCollectionsLazerToStable;
+            ChkColS2L.IsChecked = _cfg.SyncCollectionsStableToLazer;
             ChkScoresDbOnly.IsChecked = _cfg.OnlySyncScoresInScoresDb;
 
             MetricL2SModeTag.Text = _cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz
@@ -61,9 +64,8 @@ public partial class MainWindow : Window
         _cfg.SyncBeatmapsLazerToStable = ChkL2S.IsChecked == true;
         _cfg.SyncBeatmapsStableToLazer = ChkS2L.IsChecked == true;
         _cfg.SyncScoresStableToLazer = ChkScores.IsChecked == true;
-        bool cols = ChkCollections.IsChecked == true;
-        _cfg.SyncCollectionsLazerToStable = cols;
-        _cfg.SyncCollectionsStableToLazer = cols;
+        _cfg.SyncCollectionsLazerToStable = ChkColL2S.IsChecked == true;
+        _cfg.SyncCollectionsStableToLazer = ChkColS2L.IsChecked == true;
         _cfg.OnlySyncScoresInScoresDb = ChkScoresDbOnly.IsChecked == true;
 
         _cfg.Save(_configPath);
@@ -79,14 +81,18 @@ public partial class MainWindow : Window
         LaunchLazerBtn.IsEnabled = !busy;
         RefreshBtn.IsEnabled = !busy;
         SyncOnlyBtn.IsEnabled = !busy;
+        PickStablePathBtn.IsEnabled = !busy;
+        CreateShortcutsBtn.IsEnabled = !busy;
         RetryUnverifiedScoresBtn.IsEnabled = !busy;
         ModeHardlinkRadio.IsEnabled = !busy;
         ModeOszRadio.IsEnabled = !busy;
         ChkL2S.IsEnabled = !busy;
         ChkS2L.IsEnabled = !busy;
         ChkScores.IsEnabled = !busy;
-        ChkCollections.IsEnabled = !busy;
+        ChkColL2S.IsEnabled = !busy;
+        ChkColS2L.IsEnabled = !busy;
         ChkScoresDbOnly.IsEnabled = !busy;
+        CloseBtn.IsEnabled = !_isSyncing;
 
         if (status != null)
             StatusText.Text = status;
@@ -94,26 +100,48 @@ public partial class MainWindow : Window
             MainProgressBar.Value = Math.Clamp(progress.Value, 0.0, 1.0);
     }
 
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (_isSyncing)
+        {
+            e.Cancel = true;
+            StatusText.Text = "正在執行同步作業，請稍候完成後再關閉視窗。";
+            StatusText.Foreground = (Brush)FindResource("DangerBrush");
+            return;
+        }
+        base.OnClosing(e);
+    }
+
     private void AppendLog(string line)
     {
-        Dispatcher.Invoke(() =>
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        try
         {
-            LogTextBox.AppendText(line + Environment.NewLine);
-            LogTextBox.ScrollToEnd();
-        });
+            Dispatcher.Invoke(() =>
+            {
+                LogTextBox.AppendText(line + Environment.NewLine);
+                LogTextBox.ScrollToEnd();
+            });
+        }
+        catch (TaskCanceledException) { }
     }
 
     private void ReportProgress(string status, double? ratio)
     {
-        Dispatcher.Invoke(() =>
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        try
         {
-            StatusText.Text = status;
-            if (ratio.HasValue)
-                MainProgressBar.Value = Math.Clamp(ratio.Value, 0.0, 1.0);
-        });
+            Dispatcher.Invoke(() =>
+            {
+                StatusText.Text = status;
+                if (ratio.HasValue)
+                    MainProgressBar.Value = Math.Clamp(ratio.Value, 0.0, 1.0);
+            });
+        }
+        catch (TaskCanceledException) { }
     }
 
-    private async Task RunAnalyzeAsync()
+    private async Task RunAnalyzeAsync(bool cleanOldStaging = false)
     {
         if (_isBusy) return;
         SetBusy(true, "正在掃描 Stable 與 Lazer 資料庫...", 0.05);
@@ -123,8 +151,9 @@ public partial class MainWindow : Window
         try
         {
             _cfg.RefreshDetectedPaths();
-            var state = SyncState.Load(_cfg.StateFile);
-            var engine = new SyncEngine(_cfg, AppendLog, ReportProgress);
+            var cfgSnapshot = _cfg.Clone();
+            var state = SyncState.Load(cfgSnapshot.StateFile, AppendLog);
+            var engine = new SyncEngine(cfgSnapshot, AppendLog, ReportProgress);
 
             var plan = await Task.Run(() =>
             {
@@ -134,10 +163,12 @@ public partial class MainWindow : Window
                 return p;
             });
 
+            if (!IsLoaded) return;
+
             _lastPlan = plan;
             UpdateMetrics(plan);
 
-            bool running = SyncEngine.IsOsuRunning();
+            bool running = SyncEngine.IsOsuRunning(cfgSnapshot);
             if (running)
             {
                 StatusText.Text = "偵測到 osu! 正在執行中，同步前請先關閉遊戲視窗。";
@@ -145,6 +176,14 @@ public partial class MainWindow : Window
             }
             else
             {
+                if (cleanOldStaging)
+                {
+                    int cleanedStaging = await Task.Run(() => engine.CleanOldStaging());
+                    if (!IsLoaded) return;
+                    if (cleanedStaging > 0)
+                        AppendLog($"[清理] 已自動回收 {cleanedStaging} 個舊暫存 .osz 檔。");
+                }
+
                 StatusText.Text = plan.HasAnyChanges
                     ? $"掃描完成：偵測到待同步差異（Stable {plan.StableBeatmapDiffCount:N0} 難度，Lazer {plan.LazerBeatmapSetCount:N0} 套譜面）"
                     : $"兩邊已完全同步（Stable {plan.StableBeatmapDiffCount:N0} 難度，Lazer {plan.LazerBeatmapSetCount:N0} 套譜面）";
@@ -154,6 +193,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (!IsLoaded) return;
             StatusText.Text = $"掃描失敗：{ex.Message}";
             StatusText.Foreground = (Brush)FindResource("DangerBrush");
             AppendLog($"[錯誤] {ex.Message}");
@@ -161,7 +201,8 @@ public partial class MainWindow : Window
         }
         finally
         {
-            SetBusy(false);
+            if (IsLoaded)
+                SetBusy(false);
         }
     }
 
@@ -206,6 +247,7 @@ public partial class MainWindow : Window
     private async Task ExecuteAndLaunchAsync(string? target)
     {
         if (_isBusy) return;
+        _isSyncing = true;
         SetBusy(true, "正在執行同步...", 0.05);
         StatusText.Foreground = (Brush)FindResource("TextSecondaryBrush");
         LogTextBox.Clear();
@@ -213,8 +255,9 @@ public partial class MainWindow : Window
         try
         {
             _cfg.RefreshDetectedPaths();
-            var state = SyncState.Load(_cfg.StateFile);
-            var engine = new SyncEngine(_cfg, AppendLog, ReportProgress);
+            var cfgSnapshot = _cfg.Clone();
+            var state = SyncState.Load(cfgSnapshot.StateFile, AppendLog);
+            var engine = new SyncEngine(cfgSnapshot, AppendLog, ReportProgress);
 
             await Task.Run(() =>
             {
@@ -234,6 +277,7 @@ public partial class MainWindow : Window
                 }
             });
 
+            _isSyncing = false;
             if (target != null)
             {
                 StatusText.Text = $"同步完成，已啟動 osu!{target}！";
@@ -263,6 +307,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _isSyncing = false;
             if (IsLoaded)
                 SetBusy(false);
         }
@@ -301,6 +346,7 @@ public partial class MainWindow : Window
 
     private void CreateShortcutsBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         try
         {
             string exePath = Environment.ProcessPath
@@ -336,7 +382,7 @@ public partial class MainWindow : Window
         if (_isBusy) return;
         try
         {
-            var state = SyncState.Load(_cfg.StateFile);
+            var state = SyncState.Load(_cfg.StateFile, AppendLog);
             int cleared = state.ClearSentReplays();
             state.Save(_cfg.StateFile);
             AppendLog($"[狀態] 已清除 {cleared} 筆送出紀錄，重新掃描本機重播...");
@@ -351,6 +397,7 @@ public partial class MainWindow : Window
 
     private async void PickStablePathBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Title = "選擇 osu!stable 的 osu!.exe",

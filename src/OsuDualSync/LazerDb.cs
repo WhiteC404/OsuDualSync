@@ -39,6 +39,23 @@ public static class LazerDb
         return Path.Combine(lazerDataDir, "files", sha256Hash[..1], sha256Hash[..2], sha256Hash);
     }
 
+    private static Realm OpenRealmWithoutSyncContext(RealmConfiguration config)
+    {
+        var previous = SynchronizationContext.Current;
+        if (previous == null)
+            return Realm.GetInstance(config);
+
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            return Realm.GetInstance(config);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
     /// <summary>
     /// Reads the true on-disk Realm schema version in read-only dynamic mode without modifying the file.
     /// </summary>
@@ -49,7 +66,7 @@ public static class LazerDb
             IsReadOnly = true,
             IsDynamic = true,
         };
-        using var realm = Realm.GetInstance(cfg);
+        using var realm = OpenRealmWithoutSyncContext(cfg);
 
         const System.Reflection.BindingFlags flags =
             System.Reflection.BindingFlags.Instance |
@@ -76,7 +93,7 @@ public static class LazerDb
             IsDynamic = true,
         };
 
-        using var realm = Realm.GetInstance(config);
+        using var realm = OpenRealmWithoutSyncContext(config);
 
         foreach (dynamic set in realm.DynamicApi.All("BeatmapSet"))
         {
@@ -188,7 +205,7 @@ public static class LazerDb
             IsDynamic = true,
         };
 
-        using var realm = Realm.GetInstance(config);
+        using var realm = OpenRealmWithoutSyncContext(config);
 
         // Safety pre-check: ensure BeatmapCollection schema matches expectations before writing
         if (!realm.Schema.TryFindObjectSchema("BeatmapCollection", out var colSchema))

@@ -10,12 +10,19 @@ if (-not (Test-Path $launcherExe)) {
 $stableExe = Join-Path $env:LOCALAPPDATA 'osu!\osu!.exe'
 $lazerExe = Join-Path $env:LOCALAPPDATA 'osulazer\current\osu!.exe'
 
-# Auto-detect osu!stable from Windows protocol handler registry
+# Auto-detect osu!stable from Windows protocol handler registry (supports quoted and unquoted paths)
 foreach ($regPath in @('HKCU:\Software\Classes\osu\shell\open\command', 'Registry::HKEY_CLASSES_ROOT\osu\shell\open\command')) {
     if (Test-Path $regPath) {
         $cmd = (Get-ItemProperty $regPath).'(default)'
-        if ($cmd -match '"([^"]+\.exe)"' -and $matches[1] -notmatch 'osulazer' -and (Test-Path $matches[1])) {
-            $stableExe = $matches[1]
+        $candidate = $null
+        if ($cmd -match '^\s*"([^"]+\.exe)"') {
+            $candidate = $matches[1]
+        }
+        elseif ($cmd -match '^\s*([^"\r\n]+?\.exe)(?:\s|$)') {
+            $candidate = $matches[1].Trim()
+        }
+        if ($candidate -and $candidate -notmatch 'osulazer' -and (Test-Path $candidate)) {
+            $stableExe = $candidate
             break
         }
     }

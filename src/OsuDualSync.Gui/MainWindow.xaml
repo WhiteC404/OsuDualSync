@@ -82,7 +82,7 @@
                         <Button x:Name="RefreshBtn" Content="↻ 重新掃描" Style="{StaticResource SubtleButtonStyle}"
                                 Margin="0,0,10,0" Padding="11,5" Click="RefreshBtn_Click"/>
                         <Button Content="─" Style="{StaticResource TitleBarButtonStyle}" Margin="0,0,4,0" Click="MinimizeBtn_Click"/>
-                        <Button Content="✕" Style="{StaticResource TitleBarCloseButtonStyle}" Click="CloseBtn_Click"/>
+                        <Button x:Name="CloseBtn" Content="✕" Style="{StaticResource TitleBarCloseButtonStyle}" Click="CloseBtn_Click"/>
                     </StackPanel>
                 </Grid>
 
@@ -197,10 +197,11 @@
 
                         <!-- Sync Toggles Row -->
                         <WrapPanel Orientation="Horizontal" Margin="0,2,0,11">
-                            <CheckBox x:Name="ChkL2S" Content="譜面 L→S" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,18,4" Click="SyncOption_Changed"/>
-                            <CheckBox x:Name="ChkS2L" Content="譜面 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,18,4" Click="SyncOption_Changed"/>
-                            <CheckBox x:Name="ChkScores" Content="成績 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,18,4" Click="SyncOption_Changed"/>
-                            <CheckBox x:Name="ChkCollections" Content="收藏夾雙向" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,18,4" Click="SyncOption_Changed"/>
+                            <CheckBox x:Name="ChkL2S" Content="譜面 L→S" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,14,4" Click="SyncOption_Changed"/>
+                            <CheckBox x:Name="ChkS2L" Content="譜面 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,14,4" Click="SyncOption_Changed"/>
+                            <CheckBox x:Name="ChkScores" Content="成績 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,14,4" Click="SyncOption_Changed"/>
+                            <CheckBox x:Name="ChkColL2S" Content="收藏夾 L→S" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,14,4" Click="SyncOption_Changed"/>
+                            <CheckBox x:Name="ChkColS2L" Content="收藏夾 S→L" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,14,4" Click="SyncOption_Changed"/>
                             <CheckBox x:Name="ChkScoresDbOnly" Content="僅限 scores.db 本機成績" Style="{StaticResource DarkCheckBoxStyle}" Margin="0,0,0,4" Click="SyncOption_Changed"/>
                         </WrapPanel>
 

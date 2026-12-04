@@ -40,7 +40,7 @@ The single `OsuDualSync.exe` binary also supports command-line switches directly
 # Sync only without launching a game
 .\OsuDualSync.exe --sync
 
-# Clear sent replay cache so local replays are re-evaluated
+# Clear sent replay cache so local replays are re-evaluated (can be combined with --launch / --sync)
 .\OsuDualSync.exe --reset-sent-replays
 ```
 
@@ -55,8 +55,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1
 # Optional: build a fully self-contained single-file exe (~68 MB, no .NET runtime required)
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1 -SelfContained
 
-# Run unit tests only
-dotnet test OsuDualSync.sln --nologo
+# Build full solution (Core, GUI, Tests) and run unit tests
+dotnet build OsuDualSync.sln --nologo
+dotnet test OsuDualSync.sln --no-build --nologo
 ```
 
 ## Project Structure

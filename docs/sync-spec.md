@@ -44,15 +44,15 @@
    - 來源檔案位於 `LazerDataDir\files\<hash[0]>\<hash[0..2]>\<hash>`；缺檔則計數略過。
    - **Hardlink 模式（預設）**：驗證目標路徑位於資料夾前綴之內（Path Traversal 防護），呼叫 `HardlinkHelper.LinkOrCopy(src, dest)` 建立硬連結。
    - **`.osz` 模式（`LazerToStableMode = Osz`）**：經同樣的路徑遍歷防護後，將檔案以 `CompressionLevel.NoCompression` 寫入 `Songs\<name>.osz.tmp` 再以 `File.Move(..., overwrite: true)` 原子替換為 `.osz`，供 Stable 啟動時自動靜默解壓（不觸發手動修改提示且免按 `F5`）。
-   - 完成後將 `set.Id -> folderName 或 oszFileName` 寫入 `SyncState`。
+   - 若某套譜面因來源缺檔導致實際匯出檔案數為 `0`，兩種模式皆會自動清理空目標目錄／暫存檔並略過寫入 `SyncState.LazerSetToStableFolder`，避免污染狀態或產生空壓縮檔。
+   - 完成後將 `set.Id -> folderName 或 oszFileName` 寫入 `SyncState`（以 `.tmp` + `File.Move` 原子替換）。
 
 ### 3.2 譜面：Stable → Lazer（`.osz` 打包與匯入）
 
-1. 將 `osu!.db` 紀錄依 `FolderName`（忽略大小寫）分組，略過實體目錄不存在或無有效 MD5 的分組。
+1. 將 `osu!.db` 紀錄依 `FolderName`（忽略大小寫）分組，先驗證解析後完整路徑位於 `StableDir\Songs\` 根目錄內（Path Traversal 防護），再略過實體目錄不存在或無有效 MD5 的分組。
 2. 僅當該資料夾內**所有**難度 MD5 與正數 `BeatmapSetId`（`> 0`）皆不存在於 Lazer（且尚未於本批次排入相同 `BeatmapSetId`）時，排入 `StableFoldersToPackForLazer`（避免 Stable 內同時存在同 `OnlineID` 的新舊兩版資料夾時，導致 Lazer 匯入互蓋的無限迴圈；未上傳自製圖 `BeatmapSetId <= 0` 仍純以 MD5 比對）。
-3. 執行階段僅在 `stageForLazer == true`（即 `--launch lazer` 或 `--sync`）時執行打包；`--launch stable` 會略過打包以避免無謂磁碟 I/O：
-   - 先清理 `StagingDir` 內既有 `*.osz`。
-   - 檔名經 `SanitizeFileName(folderName, maxLength: 100)` 清理，衝突時遞增 `_1`、`_2` ...。
+3. 執行階段在任何非乾跑同步（包含 `--launch stable`、`--launch lazer` 與 `--sync`）且確認 `osu!` 未執行時皆會自動清理 `StagingDir` 內殘留的舊 `*.osz`（GUI 啟動掃描且未偵測到 `osu!` 時亦會自動回收）；僅在 `stageForLazer == true`（即 `--launch lazer` 或 `--sync`）時執行打包，`--launch stable` 會略過打包以避免無謂磁碟 I/O：
+   - 檔名經 `SanitizeFileName(folderName, maxLength: 100)` 清理（含 Windows 保留裝置名稱前綴保護），衝突時遞增 `_1`、`_2` ...。
    - 以 `CompressionLevel.NoCompression` 建立 `.osz` 壓縮檔（加速打包與匯入）並加入 `lazerImportQueue`。
 
 ### 3.3 本機成績：Stable → Lazer（`.osr` 匯入）
@@ -137,17 +137,17 @@
 
 | 參數 | 行為說明 | 是否改動正式檔案 |
 | :--- | :--- | :---: |
-| （無參數） | 啟動互動式文字選單（1: 啟動 Stable / 2: 啟動 Lazer / 3: Dry-Run / 4: 僅同步 / 0: 離開） | 視選項 |
+| （無參數） | 發佈版單一整合執行檔（`release\OsuDualSync.exe`）開啟深色 WPF 圖形啟動器介面；獨立 CLI（`OsuDualSync.csproj`）開啟互動式文字選單（1: 啟動 Stable / 2: 啟動 Lazer / 3: Dry-Run / 4: 僅同步 / 0: 離開） | 視選項 |
 | `--dry-run` | 完整分析並輸出摘要與前 10 項預覽（含收藏夾差異明細） | 否 |
 | `--sync` | 執行同步與 Lazer `.osz` 打包，但不啟動任一遊戲 | 是 |
-| `--launch stable` | 執行同步（略過 `.osz` 打包）並啟動 `osu!stable` | 是 |
-| `--launch lazer` | 執行同步、打包 `.osz` 並透過 CLI 分批啟動／匯入 `osu!lazer` | 是 |
+| `--launch stable` | 執行同步（略過 `.osz` 打包）並啟動 `osu!stable`（單一執行檔以精簡進度視窗執行） | 是 |
+| `--launch lazer` | 執行同步、打包 `.osz` 並透過 CLI 分批啟動／匯入 `osu!lazer`（單一執行檔以精簡進度視窗執行） | 是 |
 | `--test-realm-write-copy` | 複製 `client.realm` 至系統暫存檔測試動態收藏夾寫入，驗證前後 `SchemaVersion`、`BeatmapSet` 與 `Score` 數量完全一致後清理暫存檔 | 否 |
-| `--reset-sent-replays` | 清空 `SyncState.SentReplaySha256` 並存檔（可單獨執行或搭配其他參數） | 僅更新 `StateFile` |
+| `--reset-sent-replays` | 清空 `SyncState` 重播送出紀錄並存檔（可單獨執行，或搭配 `--launch` / `--sync` / `--dry-run` 組合使用） | 僅更新 `StateFile` |
 | `--config <path>` | 指定自訂 `config.json` 路徑（預設為執行檔所在目錄的 `config.json`） | — |
 | `--help` / `-h` / `/?` | 顯示用法說明 | 否 |
 
-**退出碼**：`0` 正常完成、`1` 執行期錯誤、`2` 不支援的 `--launch` 參數。
+**退出碼**（CLI 與單一整合執行檔一致）：`0` 正常完成、`1` 執行期錯誤、`2` 缺少或不支援的 `--launch` / `--config` 參數。
 
 ### 6.2 設定檔（`config.json`）
 
@@ -173,10 +173,10 @@
 | `OnlySyncScoresInScoresDb` | `bool` | `true` | 僅匯入列於 `scores.db` 的本機成績重播 |
 | `SyncCollectionsLazerToStable` | `bool` | `true` | 啟用 Lazer → Stable 收藏夾合併 |
 | `SyncCollectionsStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 收藏夾合併 |
-| `MaxBackupsToKeep` | `int` | `5` | 保留最新備份份數 |
-| `MaxLazerCliBatchFiles` | `int` | `40` | Lazer CLI 單批最大檔案數 |
-| `LazerIpcWaitSeconds` | `int` | `8` | 啟動 Lazer 首尾批次間 IPC 等待秒數 |
-| `MaxReplaySendAttempts` | `int` | `2` | 未在 Lazer 查到的重播最多自動送出次數（超過後改列為未入庫提示，不再無限重送） |
+| `MaxBackupsToKeep` | `int` | `5`（下限 `1`） | 保留最新備份份數 |
+| `MaxLazerCliBatchFiles` | `int` | `40`（下限 `2`） | Lazer CLI 單批最大檔案數 |
+| `LazerIpcWaitSeconds` | `int` | `8`（下限 `0`） | 啟動 Lazer 首尾批次間 IPC 等待秒數 |
+| `MaxReplaySendAttempts` | `int` | `2`（下限 `1`） | 未在 Lazer 查到的重播最多自動送出次數（超過後改列為未入庫提示，不再無限重送） |
 
 ### 6.3 狀態檔（`OsuDualSync_state.json`）
 
@@ -191,9 +191,9 @@
 
 ## 7. 安全機制與驗證要求
 
-1. **程序鎖定保護**：執行任何非 Dry-Run 寫入前呼叫 `SyncEngine.IsOsuRunning()`，只要偵測到進程名稱為 `osu!` 即中止並拋出例外。
-2. **自動備份與輪替**：寫入 `collection.db` 或 `client.realm` 前，建立 `BackupDir\yyyyMMdd_HHmmss\` 備份實際將被修改的資料庫，並依時間倒序僅保留最新 `MaxBackupsToKeep` 份。
-3. **副本驗證**：任何涉及 `client.realm` 讀寫或套件升級的變更，皆須通過 `--test-realm-write-copy`，確保寫入前後 `SchemaVersion`、`BeatmapSet` 數與 `Score` 數一致。
+1. **程序鎖定保護**：執行任何非 Dry-Run 寫入前呼叫 `SyncEngine.IsOsuRunning(cfg)`，透過 `Process.GetProcessesByName` 檢查 `osu!` 與設定檔中 `StableExe` / `LazerExe` 對應的執行檔名稱（並確保釋放原生 `Process` Handle），任一符合即中止並拋出例外。
+2. **自動備份與輪替**：寫入 `collection.db` 或 `client.realm` 前，僅於至少存在一個待備份檔案時建立 `BackupDir\yyyyMMdd_HHmmss_fff\` 槽位備份實際將被修改的資料庫（避免空備份擠掉歷史真實備份），並依時間倒序僅保留最新 `MaxBackupsToKeep` 份。
+3. **副本驗證**：任何涉及 `client.realm` 讀寫或套件升級的變更，皆須通過 `--test-realm-write-copy`（共用 `SyncEngine.RunRealmWriteCopyVerification`），確保寫入前後 `SchemaVersion`、`BeatmapSet` 數與 `Score` 數一致。
 
 ---
 

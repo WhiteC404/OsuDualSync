@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using System.Text;
 using OsuDualSync;
+using Realms;
+using Realms.Schema;
 using Xunit;
 
 namespace OsuDualSync.Tests;
@@ -339,5 +341,930 @@ public sealed class SyncTests : IDisposable
         Assert.Equal(2, cleared);
         Assert.Empty(loaded.SentReplaySha256);
         Assert.Empty(loaded.ReplaySendAttempts);
+    }
+
+    [Fact]
+    public void CliOptions_ParsesFlagsCombinationsAndRejectsInvalidLaunchOrConfig()
+    {
+        var stable = CliOptions.Parse(new[] { "--launch", "Stable" });
+        Assert.Null(stable.ValidationError);
+        Assert.Equal("stable", stable.LaunchTarget);
+        Assert.False(stable.HasCliAction);
+
+        var resetAndLaunch = CliOptions.Parse(new[] { "--reset-sent-replays", "--launch", "lazer" });
+        Assert.Null(resetAndLaunch.ValidationError);
+        Assert.True(resetAndLaunch.ResetSentReplays);
+        Assert.Equal("lazer", resetAndLaunch.LaunchTarget);
+        Assert.False(resetAndLaunch.HasCliAction);
+
+        var resetOnly = CliOptions.Parse(new[] { "--reset-sent-replays" });
+        Assert.Null(resetOnly.ValidationError);
+        Assert.True(resetOnly.ResetSentReplays);
+        Assert.True(resetOnly.HasCliAction);
+
+        var invalidLaunch = CliOptions.Parse(new[] { "--launch", "invalid" });
+        Assert.NotNull(invalidLaunch.ValidationError);
+
+        var missingLaunch = CliOptions.Parse(new[] { "--launch" });
+        Assert.NotNull(missingLaunch.ValidationError);
+
+        var missingConfig = CliOptions.Parse(new[] { "--config" });
+        Assert.NotNull(missingConfig.ValidationError);
+
+        var configFollowedByFlag = CliOptions.Parse(new[] { "--config", "--dry-run" });
+        Assert.NotNull(configFollowedByFlag.ValidationError);
+
+        var syncAndLaunch = CliOptions.Parse(new[] { "--sync", "--launch", "lazer" });
+        Assert.Null(syncAndLaunch.ValidationError);
+        Assert.True(syncAndLaunch.SyncOnly);
+        Assert.Equal("lazer", syncAndLaunch.LaunchTarget);
+        Assert.False(syncAndLaunch.HasCliAction);
+
+        var dryRunAndLaunch = CliOptions.Parse(new[] { "--dry-run", "--launch", "lazer" });
+        Assert.Null(dryRunAndLaunch.ValidationError);
+        Assert.True(dryRunAndLaunch.HasCliAction);
+    }
+
+    [Fact]
+    public void SyncConfig_NormalizesUnsafeNumericValuesAndClonesIndependently()
+    {
+        var cfg = new SyncConfig
+        {
+            MaxBackupsToKeep = 0,
+            MaxLazerCliBatchFiles = -5,
+            LazerIpcWaitSeconds = -1,
+            MaxReplaySendAttempts = 0,
+            SyncCollectionsLazerToStable = true,
+            SyncCollectionsStableToLazer = false,
+        };
+
+        cfg.NormalizeValues();
+
+        Assert.Equal(1, cfg.MaxBackupsToKeep);
+        Assert.Equal(2, cfg.MaxLazerCliBatchFiles);
+        Assert.Equal(0, cfg.LazerIpcWaitSeconds);
+        Assert.Equal(1, cfg.MaxReplaySendAttempts);
+
+        var clone = cfg.Clone();
+        cfg.StableDir = @"C:\mutated";
+        cfg.SyncCollectionsStableToLazer = true;
+
+        Assert.NotEqual(cfg.StableDir, clone.StableDir);
+        Assert.False(clone.SyncCollectionsStableToLazer);
+    }
+
+    [Fact]
+    public void SyncState_RecoversFromCorruptJsonWithWarningAndBackupAndSavesAtomically()
+    {
+        string statePath = Path.Combine(_tempDir, "state.json");
+        File.WriteAllText(statePath, "{ broken json !!!");
+
+        var warnings = new List<string>();
+        var loaded = SyncState.Load(statePath, w => warnings.Add(w));
+
+        Assert.NotEmpty(warnings);
+        Assert.Empty(loaded.LazerSetToStableFolder);
+        Assert.True(File.Exists(statePath + ".corrupt"));
+        Assert.Equal("{ broken json !!!", File.ReadAllText(statePath + ".corrupt"));
+
+        loaded.LazerSetToStableFolder["id1"] = "folder1";
+        loaded.Save(statePath);
+
+        Assert.False(File.Exists(statePath + ".tmp"));
+        var reloaded = SyncState.Load(statePath, w => warnings.Add(w));
+        Assert.Equal("folder1", reloaded.LazerSetToStableFolder["id1"]);
+    }
+
+    [Fact]
+    public void ExportLazerSetAsOsz_DoesNotWriteEmptyArchiveWhenAllFilesMissing()
+    {
+        string lazerDir = Path.Combine(_tempDir, "lazer_empty");
+        string songsDir = Path.Combine(_tempDir, "Songs_empty");
+
+        var set = new LazerBeatmapSetInfo(
+            Guid.NewGuid(),
+            999999,
+            "MissingArtist",
+            "MissingTitle",
+            false,
+            new List<string> { "deadbeef" },
+            new List<LazerFileEntry>
+            {
+                new("map.osu", "cc00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            });
+
+        var (oszName, added, missing) = SyncEngine.ExportLazerSetAsOsz(set, lazerDir, songsDir);
+
+        Assert.Equal(string.Empty, oszName);
+        Assert.Equal(0, added);
+        Assert.Equal(1, missing);
+        Assert.Empty(Directory.EnumerateFiles(songsDir));
+    }
+
+    [Fact]
+    public void SanitizeFileName_PrefixesWindowsReservedDeviceNames()
+    {
+        Assert.Equal("_CON", HardlinkHelper.SanitizeFileName("CON"));
+        Assert.Equal("_nul", HardlinkHelper.SanitizeFileName("nul"));
+        Assert.Equal("_AUX.txt", HardlinkHelper.SanitizeFileName("AUX.txt"));
+        Assert.Equal("_com1.osu", HardlinkHelper.SanitizeFileName("com1.osu"));
+        Assert.Equal("_LPT9", HardlinkHelper.SanitizeFileName("LPT9"));
+        Assert.Equal("CONSOLE", HardlinkHelper.SanitizeFileName("CONSOLE"));
+        Assert.Equal("Song Name", HardlinkHelper.SanitizeFileName("Song Name ."));
+        Assert.Equal("_CON", HardlinkHelper.SanitizeFileName("CON ."));
+        Assert.Equal("a", HardlinkHelper.SanitizeFileName("a . . "));
+        Assert.Equal("untitled", HardlinkHelper.SanitizeFileName(null));
+    }
+
+    [Fact]
+    public void GetMonitoredOsuProcessNames_IncludesDefaultAndConfiguredExecutableNames()
+    {
+        var cfg = new SyncConfig
+        {
+            StableExe = @"E:\Games\osu!\osu!stable.exe",
+            LazerExe = @"E:\Games\osulazer\osu!lazer.exe",
+        };
+
+        var names = SyncEngine.GetMonitoredOsuProcessNames(cfg);
+
+        Assert.Contains("osu!", names);
+        Assert.Contains("osu!stable", names);
+        Assert.Contains("osu!lazer", names);
+    }
+
+    [Theory]
+    [InlineData(20140608)] // Legacy format: entry size + byte AR/CS/HP/OD + no star pairs + extra Int16
+    [InlineData(20240101)] // Pre-20250107: float AR/CS/HP/OD + double (0x0d) star pairs
+    [InlineData(20250107)] // Modern: float AR/CS/HP/OD + float (0x0c) star pairs
+    public void ReadOsuDb_ParsesAllSupportedFormatVersions(int version)
+    {
+        string dbPath = Path.Combine(_tempDir, $"osu_{version}.db");
+        WriteSyntheticOsuDb(dbPath, version, "TestPlayer", new[]
+        {
+            ("ArtistA", "TitleA", "Insane", "AABBCCDD11223344AABBCCDD11223344", "map.osu", "100 ArtistA - TitleA", 1001, 100, (byte)0),
+        });
+
+        var (readVer, player, maps) = StableDb.ReadOsuDb(dbPath);
+
+        Assert.Equal(version, readVer);
+        Assert.Equal("TestPlayer", player);
+        var m = Assert.Single(maps);
+        Assert.Equal("ArtistA", m.Artist);
+        Assert.Equal("TitleA", m.Title);
+        Assert.Equal("Insane", m.DifficultyName);
+        Assert.Equal("aabbccdd11223344aabbccdd11223344", m.Md5Hash);
+        Assert.Equal("map.osu", m.OsuFileName);
+        Assert.Equal("100 ArtistA - TitleA", m.FolderName);
+        Assert.Equal(1001, m.BeatmapId);
+        Assert.Equal(100, m.BeatmapSetId);
+        Assert.Equal((byte)0, m.Mode);
+    }
+
+    [Fact]
+    public void ReadOsuString_RejectsTruncatedStreamAndUleb128Overflow()
+    {
+        // Truncated payload: indicator 0x0b, length 10, only 3 bytes available
+        using (var ms = new MemoryStream(new byte[] { 0x0b, 10, (byte)'a', (byte)'b', (byte)'c' }))
+        using (var br = new BinaryReader(ms, Encoding.UTF8))
+        {
+            Assert.Throws<EndOfStreamException>(() => StableDb.ReadOsuString(br));
+        }
+
+        // 6-byte ULEB128 (exceeds 5 bytes)
+        using (var ms = new MemoryStream(new byte[] { 0x0b, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 }))
+        using (var br = new BinaryReader(ms, Encoding.UTF8))
+        {
+            Assert.Throws<InvalidDataException>(() => StableDb.ReadOsuString(br));
+        }
+
+        // 5-byte ULEB128 overflowing signed Int32 (0x80000000)
+        using (var ms = new MemoryStream(new byte[] { 0x0b, 0x80, 0x80, 0x80, 0x80, 0x08 }))
+        using (var br = new BinaryReader(ms, Encoding.UTF8))
+        {
+            Assert.Throws<InvalidDataException>(() => StableDb.ReadOsuString(br));
+        }
+    }
+
+    [Fact]
+    public void ReadScoresDb_ParsesNormalAndTargetPracticeModBranch()
+    {
+        string scoresPath = Path.Combine(_tempDir, "scores.db");
+        using (var fs = File.Create(scoresPath))
+        using (var bw = new BinaryWriter(fs, Encoding.UTF8))
+        {
+            bw.Write(20261118); // version
+            bw.Write(1);        // 1 beatmap
+            StableDb.WriteOsuString(bw, "11223344556677889900aabbccddeeff");
+            bw.Write(2);        // 2 scores
+
+            // Score 1: Target Practice mod (1 << 23) includes trailing double
+            WriteSyntheticScoreEntry(bw, 0, 20261118, "11223344556677889900aabbccddeeff", "Player1", "rep_tp_md5", 123456, 200, 1 << 23, 639000000000000000L, 9001L, targetPracticeExtra: 0.985);
+            // Score 2: Normal score without Target Practice
+            WriteSyntheticScoreEntry(bw, 0, 20261118, "11223344556677889900aabbccddeeff", "Player1", "rep_norm_md5", 654321, 500, 0, 639000000100000000L, 9002L);
+        }
+
+        var (version, scores) = StableDb.ReadScoresDb(scoresPath);
+
+        Assert.Equal(20261118, version);
+        Assert.Equal(2, scores.Count);
+        Assert.Equal("rep_tp_md5", scores[0].ReplayMd5);
+        Assert.Equal(123456, scores[0].TotalScore);
+        Assert.Equal(1 << 23, scores[0].Mods);
+        Assert.Equal("rep_norm_md5", scores[1].ReplayMd5);
+        Assert.Equal(654321, scores[1].TotalScore);
+        Assert.Equal(9002L, scores[1].OnlineScoreId);
+    }
+
+    [Fact]
+    public void ScanReplays_ParsesOsrSkipsTruncatedAndInvalidatesCacheOnChange()
+    {
+        StableDb.ClearReplayCache();
+        string dataR = Path.Combine(_tempDir, "Data", "r");
+        Directory.CreateDirectory(dataR);
+
+        string validOsr = Path.Combine(dataR, "valid.osr");
+        string badOsr = Path.Combine(dataR, "truncated.osr");
+        File.WriteAllBytes(badOsr, new byte[10]);
+
+        var ts = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
+        WriteSyntheticOsr(validOsr, "aabbccdd11223344aabbccdd11223344", "Tester", "repmd5_1", 100000, 150, ts.UtcTicks);
+
+        var first = StableDb.ScanReplays(dataR);
+        var r1 = Assert.Single(first);
+        Assert.Equal(100000, r1.TotalScore);
+        Assert.Equal((short)150, r1.MaxCombo);
+        Assert.Equal("aabbccdd11223344aabbccdd11223344", r1.BeatmapMd5);
+        Assert.Equal(ts, r1.TimestampUtc);
+
+        // Second scan hits cache
+        var second = StableDb.ScanReplays(dataR);
+        Assert.Equal(r1.Sha256, Assert.Single(second).Sha256);
+
+        // Modify file size and timestamp -> cache must refresh
+        WriteSyntheticOsr(validOsr, "aabbccdd11223344aabbccdd11223344", "TesterUpdated", "repmd5_2", 250000, 320, ts.AddMinutes(5).UtcTicks);
+        File.SetLastWriteTimeUtc(validOsr, DateTime.UtcNow.AddSeconds(5));
+
+        var third = StableDb.ScanReplays(dataR);
+        var r3 = Assert.Single(third);
+        Assert.Equal(250000, r3.TotalScore);
+        Assert.NotEqual(r1.Sha256, r3.Sha256);
+
+        // Corrupt the previously valid file -> stale cache entry must be dropped, not returned
+        File.WriteAllBytes(validOsr, new byte[40]);
+        File.SetLastWriteTimeUtc(validOsr, DateTime.UtcNow.AddSeconds(10));
+        Assert.Empty(StableDb.ScanReplays(dataR));
+
+        // Delete file -> scan returns empty cleanly
+        File.Delete(validOsr);
+        Assert.Empty(StableDb.ScanReplays(dataR));
+    }
+
+    [Fact]
+    public void LazerDb_ReadsDynamicRealmMergesCollectionsAndPreservesSchemaVersion()
+    {
+        string lazerDir = Path.Combine(_tempDir, "lazer_realm_test");
+        string stableDir = Path.Combine(_tempDir, "stable_realm_test");
+        Directory.CreateDirectory(lazerDir);
+        Directory.CreateDirectory(stableDir);
+
+        string realmPath = Path.Combine(lazerDir, "client.realm");
+        Guid activeSetId = Guid.NewGuid();
+        Guid deletedSetId = Guid.NewGuid();
+        CreateSyntheticLazerRealm(realmPath, schemaVersion: 52, activeSetId, deletedSetId);
+
+        Assert.Equal(52UL, LazerDb.ProbeOnDiskSchemaVersion(realmPath));
+
+        var snap = LazerDb.ReadSnapshot(realmPath);
+        var activeSet = Assert.Single(snap.BeatmapSets);
+        Assert.Equal(activeSetId, activeSet.Id);
+        Assert.Equal(777, activeSet.OnlineId);
+        Assert.Equal("LazerArtist", activeSet.Artist);
+        Assert.Equal("LazerTitle", activeSet.Title);
+        Assert.Contains("11111111111111111111111111111111", snap.AllBeatmapMd5);
+
+        var activeScore = Assert.Single(snap.Scores);
+        Assert.Equal("11111111111111111111111111111111", activeScore.BeatmapMd5);
+        Assert.Equal(500000L, activeScore.LegacyTotalScore);
+        Assert.Equal(250, activeScore.MaxCombo);
+
+        Assert.Single(snap.Collections);
+        Assert.Contains("11111111111111111111111111111111", snap.Collections["Fav"]);
+
+        // Merge collections and verify SchemaVersion remains 52
+        var merged = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["Fav"] = new(StringComparer.OrdinalIgnoreCase) { "11111111111111111111111111111111", "22222222222222222222222222222222" },
+            ["NewCol"] = new(StringComparer.OrdinalIgnoreCase) { "33333333333333333333333333333333" },
+        };
+        var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, merged);
+
+        Assert.Equal(1, addedCols);
+        Assert.Equal(2, addedHashes);
+        Assert.Equal(52UL, LazerDb.ProbeOnDiskSchemaVersion(realmPath));
+
+        var after = LazerDb.ReadSnapshot(realmPath);
+        Assert.Equal(2, after.Collections.Count);
+        Assert.Equal(2, after.Collections["Fav"].Count);
+        Assert.Single(after.Collections["NewCol"]);
+
+        // Verify shared RunRealmWriteCopyVerification works end-to-end
+        StableDb.WriteCollectionDb(
+            Path.Combine(stableDir, "collection.db"),
+            20250107,
+            new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+            {
+                ["StableCol"] = new(StringComparer.OrdinalIgnoreCase) { "44444444444444444444444444444444" },
+            });
+
+        var verifyLogs = new List<string>();
+        SyncEngine.RunRealmWriteCopyVerification(
+            new SyncConfig { StableDir = stableDir, LazerDataDir = lazerDir },
+            verifyLogs.Add);
+        Assert.Contains(verifyLogs, l => l.Contains("[驗證通過]"));
+    }
+
+    [Fact]
+    public void SyncEngine_EndToEnd_HandlesHardlinkEmptyExportPathGuardStagingCleanupAndBackupSafety()
+    {
+        string stableDir = Path.Combine(_tempDir, "e2e_stable");
+        string lazerDir = Path.Combine(_tempDir, "e2e_lazer");
+        string songsDir = Path.Combine(stableDir, "Songs");
+        string backupDir = Path.Combine(_tempDir, "e2e_backups");
+        string stagingDir = Path.Combine(_tempDir, "e2e_staging");
+        string stateFile = Path.Combine(_tempDir, "e2e_state.json");
+
+        Directory.CreateDirectory(songsDir);
+        Directory.CreateDirectory(lazerDir);
+        Directory.CreateDirectory(stagingDir);
+
+        // Put a real existing backup slot to ensure empty backup doesn't prune it
+        string oldBackup = Path.Combine(backupDir, "20260101_000000_000");
+        Directory.CreateDirectory(oldBackup);
+        File.WriteAllText(Path.Combine(oldBackup, "collection.db"), "old");
+
+        // Put a stale .osz in staging to verify cleanup even when stageForLazer == false
+        string staleOsz = Path.Combine(stagingDir, "stale.osz");
+        File.WriteAllText(staleOsz, "stale");
+
+        // Create a valid Stable beatmap folder and an evil path-traversal folder outside Songs
+        string validFolder = Path.Combine(songsDir, "500 StableArtist - StableTitle");
+        Directory.CreateDirectory(validFolder);
+        File.WriteAllText(Path.Combine(validFolder, "diff.osu"), "osu file format v14");
+
+        string outsideEscapeDir = Path.Combine(stableDir, "escape_target");
+        Directory.CreateDirectory(outsideEscapeDir);
+        File.WriteAllText(Path.Combine(outsideEscapeDir, "evil.osu"), "evil");
+
+        WriteSyntheticOsuDb(Path.Combine(stableDir, "osu!.db"), 20250107, "Player", new[]
+        {
+            ("StableArtist", "StableTitle", "Hard", "aaaa0000000000000000000000000001", "diff.osu", "500 StableArtist - StableTitle", 5001, 500, (byte)0),
+            ("EvilArtist", "EvilTitle", "Evil", "aaaa0000000000000000000000000002", "evil.osu", @"..\escape_target", 5002, 501, (byte)0),
+            ("DotSlashArtist", "DotSlashTitle", "Dot", "aaaa0000000000000000000000000003", "diff.osu", "./", 5003, 502, (byte)0),
+        });
+
+        // Create Lazer realm with 2 active beatmapsets: 1 with real file on disk, 1 with missing file
+        string realmPath = Path.Combine(lazerDir, "client.realm");
+        Guid goodSetId = Guid.NewGuid();
+        Guid missingFilesSetId = Guid.NewGuid();
+        string realHash = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        string realFilePath = LazerDb.GetHashedFilePath(lazerDir, realHash);
+        Directory.CreateDirectory(Path.GetDirectoryName(realFilePath)!);
+        File.WriteAllText(realFilePath, "lazer beatmap content");
+
+        CreateSyntheticLazerRealmForE2E(realmPath, goodSetId, realHash, missingFilesSetId);
+
+        var cfg = new SyncConfig
+        {
+            StableDir = stableDir,
+            StableExe = Path.Combine(stableDir, "nonexistent_test_stable.exe"),
+            LazerDataDir = lazerDir,
+            LazerExe = Path.Combine(lazerDir, "nonexistent_test_lazer.exe"),
+            BackupDir = backupDir,
+            StagingDir = stagingDir,
+            StateFile = stateFile,
+            SyncBeatmapsLazerToStable = true,
+            LazerToStableMode = LazerToStableBeatmapMode.Hardlink,
+            SyncBeatmapsStableToLazer = true,
+            SyncScoresStableToLazer = false,
+            SyncCollectionsLazerToStable = true,
+            SyncCollectionsStableToLazer = false, // Stable has no collection.db yet -> triggers empty backup guard
+            MaxBackupsToKeep = 1,
+        };
+        cfg.NormalizeValues();
+
+        var state = new SyncState();
+        // Self-directory state entry ("./") must NOT trick Analyze into skipping goodSetId
+        state.LazerSetToStableFolder[goodSetId.ToString()] = "./";
+        var engine = new SyncEngine(cfg, _ => { });
+        var plan = engine.Analyze(state);
+
+        // Path traversal folder must NOT be queued
+        var s2l = Assert.Single(plan.StableFoldersToPackForLazer);
+        Assert.Equal("500 StableArtist - StableTitle", s2l.FolderName);
+        Assert.Equal(2, plan.LazerSetsToHardlinkToStable.Count);
+        Assert.Equal(1, plan.CollectionsAddedToStable);
+
+        // Execute with stageForLazer: false (simulates --launch stable)
+        var queue = engine.Execute(plan, state, dryRun: false, stageForLazer: false);
+        Assert.Empty(queue);
+
+        // Stale staging file must be cleaned even when stageForLazer == false
+        Assert.False(File.Exists(staleOsz));
+
+        // Good Lazer set hardlinked & recorded; all-missing set skipped & NOT recorded
+        Assert.True(state.LazerSetToStableFolder.ContainsKey(goodSetId.ToString()));
+        Assert.False(state.LazerSetToStableFolder.ContainsKey(missingFilesSetId.ToString()));
+        string restoredFile = Path.Combine(songsDir, state.LazerSetToStableFolder[goodSetId.ToString()], "good.osu");
+        Assert.True(File.Exists(restoredFile));
+
+        // Stable collection.db created, AND existing oldBackup was NOT pruned because no pre-existing collection.db existed to back up
+        Assert.True(File.Exists(Path.Combine(stableDir, "collection.db")));
+        Assert.True(Directory.Exists(oldBackup));
+    }
+
+    [Fact]
+    public void SyncEngine_EndToEnd_OszModeSkipsEmptySetAndPrunesOldBackupsWhenTargetDbExists()
+    {
+        string stableDir = Path.Combine(_tempDir, "e2e_osz_stable");
+        string lazerDir = Path.Combine(_tempDir, "e2e_osz_lazer");
+        string songsDir = Path.Combine(stableDir, "Songs");
+        string backupDir = Path.Combine(_tempDir, "e2e_osz_backups");
+        string stagingDir = Path.Combine(_tempDir, "e2e_osz_staging");
+        string stateFile = Path.Combine(_tempDir, "e2e_osz_state.json");
+
+        Directory.CreateDirectory(songsDir);
+        Directory.CreateDirectory(lazerDir);
+
+        // Pre-existing collection.db + 2 old backups with MaxBackupsToKeep = 1 -> backup should create a new slot and prune older ones
+        StableDb.WriteCollectionDb(
+            Path.Combine(stableDir, "collection.db"),
+            20250107,
+            new Dictionary<string, HashSet<string>>(StringComparer.Ordinal));
+        string oldBackup1 = Path.Combine(backupDir, "20250101_000000_000");
+        string oldBackup2 = Path.Combine(backupDir, "20250102_000000_000");
+        Directory.CreateDirectory(oldBackup1);
+        Directory.CreateDirectory(oldBackup2);
+
+        WriteSyntheticOsuDb(Path.Combine(stableDir, "osu!.db"), 20250107, "Player", Array.Empty<(string, string, string, string, string, string, int, int, byte)>());
+
+        string realmPath = Path.Combine(lazerDir, "client.realm");
+        Guid goodSetId = Guid.NewGuid();
+        Guid missingSetId = Guid.NewGuid();
+        string realHash = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
+        string realFilePath = LazerDb.GetHashedFilePath(lazerDir, realHash);
+        Directory.CreateDirectory(Path.GetDirectoryName(realFilePath)!);
+        File.WriteAllText(realFilePath, "lazer beatmap content");
+
+        CreateSyntheticLazerRealmForE2E(realmPath, goodSetId, realHash, missingSetId);
+
+        var cfg = new SyncConfig
+        {
+            StableDir = stableDir,
+            StableExe = Path.Combine(stableDir, "nonexistent_test_stable.exe"),
+            LazerDataDir = lazerDir,
+            LazerExe = Path.Combine(lazerDir, "nonexistent_test_lazer.exe"),
+            BackupDir = backupDir,
+            StagingDir = stagingDir,
+            StateFile = stateFile,
+            SyncBeatmapsLazerToStable = true,
+            LazerToStableMode = LazerToStableBeatmapMode.Osz,
+            SyncBeatmapsStableToLazer = false,
+            SyncScoresStableToLazer = false,
+            SyncCollectionsLazerToStable = true,
+            SyncCollectionsStableToLazer = false,
+            MaxBackupsToKeep = 1,
+        };
+        cfg.NormalizeValues();
+
+        var state = new SyncState();
+        var engine = new SyncEngine(cfg, _ => { });
+        var plan = engine.Analyze(state);
+        engine.Execute(plan, state, dryRun: false, stageForLazer: false);
+
+        // Good set exported as .osz & recorded; all-missing set produced no .osz & was NOT recorded
+        Assert.True(state.LazerSetToStableFolder.ContainsKey(goodSetId.ToString()));
+        Assert.False(state.LazerSetToStableFolder.ContainsKey(missingSetId.ToString()));
+        var oszFiles = Directory.GetFiles(songsDir, "*.osz");
+        var exportedOsz = Assert.Single(oszFiles);
+        Assert.Equal(state.LazerSetToStableFolder[goodSetId.ToString()], Path.GetFileName(exportedOsz));
+
+        // Backup rotation: exactly 1 newest backup slot kept containing collection.db; old slots pruned
+        var remainingBackups = Directory.GetDirectories(backupDir);
+        var keptBackup = Assert.Single(remainingBackups);
+        Assert.NotEqual(oldBackup1, keptBackup);
+        Assert.NotEqual(oldBackup2, keptBackup);
+        Assert.True(File.Exists(Path.Combine(keptBackup, "collection.db")));
+    }
+
+    [Fact]
+    public void LaunchLazer_PersistsReplayAttemptsPerBatchAndRecoversCleanlyOnMidBatchFailure()
+    {
+        string stateFile = Path.Combine(_tempDir, "launch_state.json");
+        var cfg = new SyncConfig
+        {
+            LazerExe = Path.Combine(_tempDir, "fake_lazer.exe"),
+            StateFile = stateFile,
+            MaxLazerCliBatchFiles = 2,
+            LazerIpcWaitSeconds = 0,
+        };
+
+        var ts = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        var rep1 = new StableReplayHeader(@"E:\r\1.osr", "sha_batch1", 0, 20261118, "md5_1", "P", "rm1", 1000, 10, 0, ts.UtcTicks, ts);
+        var rep2 = new StableReplayHeader(@"E:\r\2.osr", "sha_deferred", 0, 20261118, "md5_1", "P", "rm2", 2000, 20, 0, ts.UtcTicks, ts);
+        var rep3 = new StableReplayHeader(@"E:\r\3.osr", "sha_batch2", 0, 20261118, "md5_2", "P", "rm3", 3000, 30, 0, ts.UtcTicks, ts);
+
+        var plan = new SyncPlan();
+        plan.StableReplaysToImportToLazer.AddRange(new[] { rep1, rep2, rep3 });
+        plan.PackedFolderOszPaths["map1"] = @"E:\staging\map1.osz";
+        plan.ReplaysByQueuedFolder["map1"] = new List<StableReplayHeader> { rep1, rep2 };
+
+        var importFiles = new List<string> { @"E:\staging\map1.osz", rep1.FilePath, rep2.FilePath, rep3.FilePath };
+        var state = new SyncState();
+        var engine = new SyncEngine(cfg, _ => { });
+
+        var dispatchedBatches = new List<List<string>>();
+        int callCount = 0;
+
+        // Batch 1 succeeds ([map1.osz, 1.osr], with 2.osr deferred due to maxBatchFiles=2); Batch 2 ([3.osr]) throws
+        Assert.Throws<InvalidOperationException>(() =>
+            engine.LaunchLazer(importFiles, state, plan, psi =>
+            {
+                callCount++;
+                dispatchedBatches.Add(psi.ArgumentList.ToList());
+                if (callCount == 2)
+                    throw new InvalidOperationException("Simulated IPC failure on batch 2");
+            }));
+
+        Assert.Equal(2, dispatchedBatches.Count);
+        Assert.Equal(new[] { @"E:\staging\map1.osz", @"E:\r\1.osr" }, dispatchedBatches[0]);
+        Assert.Equal(new[] { @"E:\r\3.osr" }, dispatchedBatches[1]);
+
+        // Reload state from disk: batch 1's replay MUST already be persisted; deferred & failed batch 2 replays MUST NOT
+        var persisted = SyncState.Load(stateFile);
+        Assert.Equal(1, persisted.GetReplaySendAttempts("sha_batch1"));
+        Assert.Equal(0, persisted.GetReplaySendAttempts("sha_deferred"));
+        Assert.Equal(0, persisted.GetReplaySendAttempts("sha_batch2"));
+    }
+
+    private static void WriteSyntheticOsuDb(
+        string path,
+        int version,
+        string playerName,
+        IEnumerable<(string Artist, string Title, string Diff, string Md5, string OsuFile, string Folder, int BeatmapId, int SetId, byte Mode)> entries)
+    {
+        var list = entries.ToList();
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+
+        bw.Write(version);
+        bw.Write(list.Count); // folder count
+        bw.Write(true);       // account unlocked
+        bw.Write(0L);         // unlock date
+        StableDb.WriteOsuString(bw, playerName);
+        bw.Write(list.Count);
+
+        foreach (var e in list)
+        {
+            if (version < 20191106)
+                bw.Write(0); // entry byte size placeholder
+
+            StableDb.WriteOsuString(bw, e.Artist);
+            StableDb.WriteOsuString(bw, e.Artist);
+            StableDb.WriteOsuString(bw, e.Title);
+            StableDb.WriteOsuString(bw, e.Title);
+            StableDb.WriteOsuString(bw, "Creator");
+            StableDb.WriteOsuString(bw, e.Diff);
+            StableDb.WriteOsuString(bw, "audio.mp3");
+            StableDb.WriteOsuString(bw, e.Md5);
+            StableDb.WriteOsuString(bw, e.OsuFile);
+            bw.Write((byte)4);  // ranked status
+            bw.Write((short)100);
+            bw.Write((short)50);
+            bw.Write((short)1);
+            bw.Write(0L); // last mod time
+
+            if (version < 20140609)
+            {
+                bw.Write(new byte[] { 9, 4, 5, 8 });
+            }
+            else
+            {
+                bw.Write(9.0f);
+                bw.Write(4.0f);
+                bw.Write(5.0f);
+                bw.Write(8.0f);
+            }
+
+            bw.Write(1.4); // slider velocity
+
+            if (version >= 20140609)
+            {
+                for (int modeIdx = 0; modeIdx < 4; modeIdx++)
+                {
+                    bw.Write(1); // 1 star pair
+                    bw.Write((byte)0x08);
+                    bw.Write(0); // nomod
+                    if (version >= 20250107)
+                    {
+                        bw.Write((byte)0x0c);
+                        bw.Write(5.25f);
+                    }
+                    else
+                    {
+                        bw.Write((byte)0x0d);
+                        bw.Write(5.25);
+                    }
+                }
+            }
+
+            bw.Write(120);   // drain time
+            bw.Write(130000); // total time
+            bw.Write(30000);  // preview time
+
+            bw.Write(2); // 2 timing points (17 bytes each)
+            for (int t = 0; t < 2; t++)
+            {
+                bw.Write(500.0);
+                bw.Write(1000.0 * t);
+                bw.Write(true);
+            }
+
+            bw.Write(e.BeatmapId);
+            bw.Write(e.SetId);
+            bw.Write(0); // thread id
+            bw.Write(new byte[] { 9, 9, 9, 9 }); // grades
+            bw.Write((short)0);  // local offset
+            bw.Write(0.7f);      // stack leniency
+            bw.Write(e.Mode);
+            StableDb.WriteOsuString(bw, ""); // source
+            StableDb.WriteOsuString(bw, ""); // tags
+            bw.Write((short)0); // online offset
+            StableDb.WriteOsuString(bw, ""); // font
+            bw.Write(false); // unplayed
+            bw.Write(0L);    // last played
+            bw.Write(false); // is osz2
+            StableDb.WriteOsuString(bw, e.Folder);
+            bw.Write(0L);    // last checked
+            bw.Write(false); // ignore sound
+            bw.Write(false); // ignore skin
+            bw.Write(false); // disable storyboard
+            bw.Write(false); // disable video
+            bw.Write(false); // visual override
+            if (version < 20140609)
+                bw.Write((short)0);
+            bw.Write(0);       // last mod time int
+            bw.Write((byte)0); // mania scroll speed
+        }
+    }
+
+    private static void WriteSyntheticScoreEntry(
+        BinaryWriter bw,
+        byte mode,
+        int scoreVersion,
+        string mapMd5,
+        string player,
+        string replayMd5,
+        int totalScore,
+        short maxCombo,
+        int mods,
+        long ticks,
+        long onlineScoreId,
+        double? targetPracticeExtra = null)
+    {
+        bw.Write(mode);
+        bw.Write(scoreVersion);
+        StableDb.WriteOsuString(bw, mapMd5);
+        StableDb.WriteOsuString(bw, player);
+        StableDb.WriteOsuString(bw, replayMd5);
+        bw.Write((short)100);
+        bw.Write((short)5);
+        bw.Write((short)0);
+        bw.Write((short)20);
+        bw.Write((short)2);
+        bw.Write((short)0);
+        bw.Write(totalScore);
+        bw.Write(maxCombo);
+        bw.Write(true);
+        bw.Write(mods);
+        StableDb.WriteOsuString(bw, "");
+        bw.Write(ticks);
+        bw.Write(-1);
+        bw.Write(onlineScoreId);
+        if ((mods & (1 << 23)) != 0)
+            bw.Write(targetPracticeExtra ?? 0.0);
+    }
+
+    private static void WriteSyntheticOsr(
+        string path,
+        string beatmapMd5,
+        string playerName,
+        string replayMd5,
+        int totalScore,
+        short maxCombo,
+        long ticks)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+        bw.Write((byte)0);
+        bw.Write(20261118);
+        StableDb.WriteOsuString(bw, beatmapMd5);
+        StableDb.WriteOsuString(bw, playerName);
+        StableDb.WriteOsuString(bw, replayMd5);
+        bw.Write((short)100);
+        bw.Write((short)5);
+        bw.Write((short)0);
+        bw.Write((short)20);
+        bw.Write((short)2);
+        bw.Write((short)0);
+        bw.Write(totalScore);
+        bw.Write(maxCombo);
+        bw.Write(true);
+        bw.Write(0); // mods
+        StableDb.WriteOsuString(bw, ""); // life bar
+        bw.Write(ticks);
+        bw.Write(4); // replay data len
+        bw.Write(new byte[] { 1, 2, 3, 4 });
+    }
+
+    private static RealmSchema BuildSyntheticLazerSchema()
+    {
+        var realmFile = new ObjectSchema.Builder("RealmFile", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("Hash", RealmValueType.String, isPrimaryKey: true, isNullable: false),
+        }.Build();
+
+        var namedFile = new ObjectSchema.Builder("RealmNamedFileUsage", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Object("File", "RealmFile"),
+            Property.Primitive("Filename", RealmValueType.String, isNullable: true),
+        }.Build();
+
+        var metadata = new ObjectSchema.Builder("BeatmapMetadata", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("Artist", RealmValueType.String, isNullable: true),
+            Property.Primitive("Title", RealmValueType.String, isNullable: true),
+        }.Build();
+
+        var beatmap = new ObjectSchema.Builder("Beatmap", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("ID", RealmValueType.Guid, isPrimaryKey: true, isNullable: false),
+            Property.Primitive("MD5Hash", RealmValueType.String, isNullable: true),
+            Property.Object("Metadata", "BeatmapMetadata"),
+        }.Build();
+
+        var beatmapSet = new ObjectSchema.Builder("BeatmapSet", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("ID", RealmValueType.Guid, isPrimaryKey: true, isNullable: false),
+            Property.Primitive("OnlineID", RealmValueType.Int, isNullable: false),
+            Property.Primitive("DeletePending", RealmValueType.Bool, isNullable: false),
+            Property.Primitive("Protected", RealmValueType.Bool, isNullable: false),
+            Property.ObjectList("Beatmaps", "Beatmap"),
+            Property.ObjectList("Files", "RealmNamedFileUsage"),
+        }.Build();
+
+        var score = new ObjectSchema.Builder("Score", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("ID", RealmValueType.Guid, isPrimaryKey: true, isNullable: false),
+            Property.Primitive("Hash", RealmValueType.String, isNullable: true),
+            Property.Primitive("BeatmapHash", RealmValueType.String, isNullable: true),
+            Property.Object("BeatmapInfo", "Beatmap"),
+            Property.Primitive("Date", RealmValueType.Date, isNullable: false),
+            Property.Primitive("TotalScore", RealmValueType.Int, isNullable: false),
+            Property.Primitive("LegacyTotalScore", RealmValueType.Int, isNullable: true),
+            Property.Primitive("MaxCombo", RealmValueType.Int, isNullable: false),
+            Property.Primitive("DeletePending", RealmValueType.Bool, isNullable: false),
+            Property.ObjectList("Files", "RealmNamedFileUsage"),
+        }.Build();
+
+        var collection = new ObjectSchema.Builder("BeatmapCollection", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("ID", RealmValueType.Guid, isPrimaryKey: true, isNullable: false),
+            Property.Primitive("Name", RealmValueType.String, isNullable: true),
+            Property.PrimitiveList("BeatmapMD5Hashes", RealmValueType.String, areElementsNullable: false),
+            Property.Primitive("LastModified", RealmValueType.Date, isNullable: false),
+        }.Build();
+
+        return new RealmSchema.Builder { realmFile, namedFile, metadata, beatmap, beatmapSet, score, collection }.Build();
+    }
+
+    private static Realm OpenTestRealmWithoutSyncContext(RealmConfiguration cfg)
+    {
+        var prev = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            return Realm.GetInstance(cfg);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prev);
+        }
+    }
+
+    private static void CreateSyntheticLazerRealm(string realmPath, ulong schemaVersion, Guid activeSetId, Guid deletedSetId)
+    {
+        var cfg = new RealmConfiguration(realmPath)
+        {
+            Schema = BuildSyntheticLazerSchema(),
+            SchemaVersion = schemaVersion,
+            IsDynamic = true,
+        };
+        using var realm = OpenTestRealmWithoutSyncContext(cfg);
+        realm.Write(() =>
+        {
+            dynamic rf = realm.DynamicApi.CreateObject("RealmFile", "aa11223344556677889900aabbccddeeff00112233445566778899aabbccddee");
+            dynamic md = realm.DynamicApi.CreateObject("BeatmapMetadata");
+            md.Artist = "LazerArtist";
+            md.Title = "LazerTitle";
+
+            dynamic bm = realm.DynamicApi.CreateObject("Beatmap", Guid.NewGuid());
+            bm.MD5Hash = "11111111111111111111111111111111";
+            bm.Metadata = md;
+
+            dynamic set = realm.DynamicApi.CreateObject("BeatmapSet", activeSetId);
+            set.OnlineID = 777;
+            set.DeletePending = false;
+            set.Protected = false;
+            set.Beatmaps.Add(bm);
+            dynamic usage = realm.DynamicApi.CreateObject("RealmNamedFileUsage");
+            usage.File = rf;
+            usage.Filename = "map.osu";
+            set.Files.Add(usage);
+
+            dynamic delSet = realm.DynamicApi.CreateObject("BeatmapSet", deletedSetId);
+            delSet.OnlineID = 888;
+            delSet.DeletePending = true;
+            delSet.Protected = false;
+
+            dynamic sc = realm.DynamicApi.CreateObject("Score", Guid.NewGuid());
+            sc.Hash = "scorehash1";
+            sc.BeatmapHash = "sha256_placeholder";
+            sc.BeatmapInfo = bm;
+            sc.Date = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+            sc.TotalScore = 850000L;
+            sc.LegacyTotalScore = 500000L;
+            sc.MaxCombo = 250;
+            sc.DeletePending = false;
+
+            dynamic col = realm.DynamicApi.CreateObject("BeatmapCollection", Guid.NewGuid());
+            col.Name = "Fav";
+            col.LastModified = DateTimeOffset.UtcNow;
+            col.BeatmapMD5Hashes.Add("11111111111111111111111111111111");
+        });
+    }
+
+    private static void CreateSyntheticLazerRealmForE2E(string realmPath, Guid goodSetId, string realHash, Guid missingSetId)
+    {
+        var cfg = new RealmConfiguration(realmPath)
+        {
+            Schema = BuildSyntheticLazerSchema(),
+            SchemaVersion = 52,
+            IsDynamic = true,
+        };
+        using var realm = OpenTestRealmWithoutSyncContext(cfg);
+        realm.Write(() =>
+        {
+            dynamic rfGood = realm.DynamicApi.CreateObject("RealmFile", realHash);
+            dynamic rfMissing = realm.DynamicApi.CreateObject("RealmFile", "ff00112233445566778899aabbccddeeff00112233445566778899aabbccddee");
+
+            dynamic md1 = realm.DynamicApi.CreateObject("BeatmapMetadata");
+            md1.Artist = "GoodArtist";
+            md1.Title = "GoodTitle";
+            dynamic bm1 = realm.DynamicApi.CreateObject("Beatmap", Guid.NewGuid());
+            bm1.MD5Hash = "bbbb0000000000000000000000000001";
+            bm1.Metadata = md1;
+
+            dynamic set1 = realm.DynamicApi.CreateObject("BeatmapSet", goodSetId);
+            set1.OnlineID = 901;
+            set1.DeletePending = false;
+            set1.Protected = false;
+            set1.Beatmaps.Add(bm1);
+            dynamic u1 = realm.DynamicApi.CreateObject("RealmNamedFileUsage");
+            u1.File = rfGood;
+            u1.Filename = "good.osu";
+            set1.Files.Add(u1);
+
+            dynamic md2 = realm.DynamicApi.CreateObject("BeatmapMetadata");
+            md2.Artist = "MissingArtist";
+            md2.Title = "MissingTitle";
+            dynamic bm2 = realm.DynamicApi.CreateObject("Beatmap", Guid.NewGuid());
+            bm2.MD5Hash = "bbbb0000000000000000000000000002";
+            bm2.Metadata = md2;
+
+            dynamic set2 = realm.DynamicApi.CreateObject("BeatmapSet", missingSetId);
+            set2.OnlineID = 902;
+            set2.DeletePending = false;
+            set2.Protected = false;
+            set2.Beatmaps.Add(bm2);
+            dynamic u2 = realm.DynamicApi.CreateObject("RealmNamedFileUsage");
+            u2.File = rfMissing;
+            u2.Filename = "missing.osu";
+            set2.Files.Add(u2);
+
+            dynamic col = realm.DynamicApi.CreateObject("BeatmapCollection", Guid.NewGuid());
+            col.Name = "FromLazer";
+            col.LastModified = DateTimeOffset.UtcNow;
+            col.BeatmapMD5Hashes.Add("bbbb0000000000000000000000000001");
+        });
     }
 }

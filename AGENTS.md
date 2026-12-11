@@ -22,11 +22,11 @@ OsuDualSync/
 │  ├─ StableDb.cs          # osu!.db / scores.db / collection.db / .osr 二進位讀寫與重播掃描快取
 │  ├─ LazerDb.cs           # client.realm 唯讀快照、Schema 探測與動態收藏夾寫入
 │  └─ HardlinkHelper.cs    # Win32 CreateHardLinkW 封裝、備援複製與檔名清理（含 Windows 保留名）
-├─ src/OsuDualSync.Gui/    # 深色 WPF 圖形啟動器（OsuDualSyncLauncher.exe / release\OsuDualSync.exe）與精簡進度視窗
+├─ src/OsuDualSync.Gui/    # 深色 WPF 圖形啟動器（單一整合執行檔 release\OsuDualSync.exe）與精簡進度視窗
 ├─ tests/OsuDualSync.Tests/
 │  └─ SyncTests.cs         # xUnit 單元測試
 ├─ scripts/
-│  ├─ Build-Publish.ps1    # 編譯全方案、跑 Release 測試並發佈至 publish/ 與 release/
+│  ├─ Build-Publish.ps1    # 編譯全方案、跑 Release 測試並發佈單一整合執行檔至 release/
 │  ├─ Install-Shortcuts.ps1 # 於桌面建立帶原版圖示的 3 個無黑框捷徑
 │  ├─ DryRun.bat           # 預覽差異（唯讀）
 │  ├─ Launch-Stable.bat    # 同步並啟動 osu!stable
@@ -49,7 +49,7 @@ OsuDualSync/
 4. **禁止直接寫入 `osu!.db` 與 `scores.db`**：
    - Stable 資料庫僅允許透過 `.tmp` + `File.Move(..., overwrite: true)` 原子方式寫入 `collection.db`，並透過硬連結／複製還原 `Songs/` 內的譜面檔案。
 5. **禁止提交使用者資料與本機產物**：
-   - 嚴禁將 `*.realm`、`*.realm.lock`、`*.realm.note`、`*.realm.management/`、`*.db`、`*.osz`、`*.osr`、`config.json`、`*_state.json`、`OsuDualSync_Backups/`、`OsuDualSync_Staging/`、`publish/`、`release/` 提交進 Git。
+   - 嚴禁將 `*.realm`、`*.realm.lock`、`*.realm.note`、`*.realm.management/`、`*.db`、`*.db*.tmp`、`*.osz`、`*.osz*.tmp`、`*.osr`、`config.json`、`config.json*.tmp`、`config.json.corrupt`、`*_state.json`、`*_state.json*.tmp`、`*_state.json.corrupt`、`OsuDualSync_Backups/`、`OsuDualSync_Staging/`、`publish/`、`release/` 提交進 Git。
 
 ## 關鍵技術約束
 
@@ -59,8 +59,8 @@ OsuDualSync/
   - 收藏夾名稱區分大小寫（`StringComparer.Ordinal`）。
   - 譜面 MD5、重播 MD5 與檔案 SHA-256 皆以 `StringComparer.OrdinalIgnoreCase` 比對，寫入或儲存時統一轉為小寫（`ToLowerInvariant()`）。
 - **路徑安全性與自動偵測**：
-  - `SyncConfig.RefreshDetectedPaths()` 會讀取 `%APPDATA%\osu\storage.ini` 的 `FullPath`；修改設定邏輯時須注意其自動覆寫行為。
-  - Lazer → Stable 還原檔案至 `Songs/` 時，必須保留 `fullTargetRoot` 路徑遍歷（Path Traversal）檢查。
+  - `SyncConfig.RefreshDetectedPaths()` 僅在 `LazerDataDir` 為空或缺少 `client.realm` 時才透過 `%APPDATA%\osu\storage.ini` 的 `FullPath` 自動偵測，避免覆寫使用者明確指定的有效路徑。
+  - Lazer → Stable 還原檔案（Hardlink `fullTargetRoot` / `.osz` `virtualRoot`）與 Stable → Lazer 目錄掃描（`fullSongsRoot`）皆須保留路徑遍歷（Path Traversal）與相對路徑清理檢查。
 - **避免無謂 I/O**：啟動 Stable（`--launch stable`）時 `stageForLazer` 應維持 `false`，不應額外打包 `.osz`。
 
 ## 標準開發與驗證流程
@@ -78,7 +78,7 @@ dotnet run --project src\OsuDualSync\OsuDualSync.csproj -- --dry-run
 # 3. client.realm 暫存副本寫入驗證（修改 LazerDb、收藏夾邏輯或升級 Realm 套件時必跑）
 dotnet run --project src\OsuDualSync\OsuDualSync.csproj -- --test-realm-write-copy
 
-# 4. 發佈框架相依版至 publish\OsuDualSyncLauncher.exe 並產出單一整合執行檔 release\OsuDualSync.exe
+# 4. 跑 Release 測試並發佈單一整合執行檔至 release\OsuDualSync.exe（加 -SelfContained 產出獨立自包含版 release\OsuDualSync-win-x64-standalone.exe）
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1
 ```
 

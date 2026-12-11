@@ -1,4 +1,6 @@
 using Realms;
+using Realms.Exceptions;
+using Realms.Schema;
 
 namespace OsuDualSync;
 
@@ -34,9 +36,17 @@ public static class LazerDb
 {
     public static string GetHashedFilePath(string lazerDataDir, string sha256Hash)
     {
-        if (sha256Hash.Length < 2)
+        if (string.IsNullOrEmpty(sha256Hash) || sha256Hash.Length < 2)
             throw new ArgumentException("Invalid lazer file hash", nameof(sha256Hash));
-        return Path.Combine(lazerDataDir, "files", sha256Hash[..1], sha256Hash[..2], sha256Hash);
+
+        foreach (char c in sha256Hash)
+        {
+            if (!char.IsAsciiHexDigit(c))
+                throw new ArgumentException("Invalid lazer file hash", nameof(sha256Hash));
+        }
+
+        string normalized = sha256Hash.ToLowerInvariant();
+        return Path.Combine(lazerDataDir, "files", normalized[..1], normalized[..2], normalized);
     }
 
     private static Realm OpenRealmWithoutSyncContext(RealmConfiguration config)
@@ -66,21 +76,31 @@ public static class LazerDb
             IsReadOnly = true,
             IsDynamic = true,
         };
-        using var realm = OpenRealmWithoutSyncContext(cfg);
 
-        const System.Reflection.BindingFlags flags =
-            System.Reflection.BindingFlags.Instance |
-            System.Reflection.BindingFlags.Public |
-            System.Reflection.BindingFlags.NonPublic;
+        try
+        {
+            using var realm = OpenRealmWithoutSyncContext(cfg);
 
-        object? handle = typeof(Realm).GetField("SharedRealmHandle", flags)?.GetValue(realm)
-                         ?? typeof(Realm).GetProperty("SharedRealmHandle", flags)?.GetValue(realm);
-        if (handle == null) return null;
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.Public |
+                System.Reflection.BindingFlags.NonPublic;
 
-        var getVer = handle.GetType().GetMethod("GetSchemaVersion", flags);
-        if (getVer == null) return null;
+            object? handle = typeof(Realm).GetField("SharedRealmHandle", flags)?.GetValue(realm)
+                             ?? typeof(Realm).GetProperty("SharedRealmHandle", flags)?.GetValue(realm);
+            if (handle == null) return null;
 
-        return getVer.Invoke(handle, null) is ulong ver ? ver : null;
+            var getVer = handle.GetType().GetMethod("GetSchemaVersion", flags, binder: null, types: Type.EmptyTypes, modifiers: null);
+            if (getVer == null) return null;
+
+            return getVer.Invoke(handle, null) is ulong ver && ver != ulong.MaxValue ? ver : null;
+        }
+        catch (RealmFileAccessErrorException ex)
+        {
+            throw new InvalidOperationException(
+                $"無法開啟 Lazer 資料庫 '{realmPath}'（可能正被 osu!lazer 鎖定），請先關閉 osu!lazer 後重試。",
+                ex);
+        }
     }
 
     public static LazerSnapshot ReadSnapshot(string realmPath)
@@ -93,99 +113,115 @@ public static class LazerDb
             IsDynamic = true,
         };
 
-        using var realm = OpenRealmWithoutSyncContext(config);
-
-        foreach (dynamic set in realm.DynamicApi.All("BeatmapSet"))
+        try
         {
-            bool deletePending = set.DeletePending;
-            if (deletePending) continue;
+            using var realm = OpenRealmWithoutSyncContext(config);
 
-            Guid id = set.ID;
-            int onlineId = (int)set.OnlineID;
-            bool isProtected = set.Protected;
+            if (!realm.Schema.TryFindObjectSchema("BeatmapSet", out _))
+                throw new InvalidOperationException("client.realm 中找不到預期的 BeatmapSet 資料表（資料庫可能損毀或為不相容的 Schema 版本）。");
+            if (!realm.Schema.TryFindObjectSchema("Score", out _))
+                throw new InvalidOperationException("client.realm 中找不到預期的 Score 資料表（資料庫可能損毀或為不相容的 Schema 版本）。");
+            if (!realm.Schema.TryFindObjectSchema("BeatmapCollection", out _))
+                throw new InvalidOperationException("client.realm 中找不到預期的 BeatmapCollection 資料表（資料庫可能損毀或為不相容的 Schema 版本）。");
 
-            string artist = "Unknown";
-            string title = "Unknown";
-            var md5s = new List<string>();
-
-            foreach (dynamic bm in set.Beatmaps)
+            foreach (dynamic set in realm.DynamicApi.All("BeatmapSet"))
             {
-                string? md5 = bm.MD5Hash;
-                if (!string.IsNullOrWhiteSpace(md5))
+                bool deletePending = set.DeletePending;
+                if (deletePending) continue;
+
+                Guid id = set.ID;
+                int onlineId = (int)set.OnlineID;
+                bool isProtected = set.Protected;
+
+                string artist = "Unknown";
+                string title = "Unknown";
+                var md5s = new List<string>();
+
+                foreach (dynamic bm in set.Beatmaps)
                 {
-                    var norm = md5.Trim().ToLowerInvariant();
-                    md5s.Add(norm);
-                    snapshot.AllBeatmapMd5.Add(norm);
+                    string? md5 = bm.MD5Hash;
+                    if (!string.IsNullOrWhiteSpace(md5))
+                    {
+                        var norm = md5.Trim().ToLowerInvariant();
+                        md5s.Add(norm);
+                        snapshot.AllBeatmapMd5.Add(norm);
+                    }
+
+                    if ((artist == "Unknown" || title == "Unknown") && bm.Metadata != null)
+                    {
+                        string? a = bm.Metadata.Artist;
+                        string? t = bm.Metadata.Title;
+                        if (artist == "Unknown" && !string.IsNullOrWhiteSpace(a)) artist = a;
+                        if (title == "Unknown" && !string.IsNullOrWhiteSpace(t)) title = t;
+                    }
                 }
 
-                if (artist == "Unknown" && bm.Metadata != null)
+                var files = new List<LazerFileEntry>();
+                foreach (dynamic f in set.Files)
                 {
-                    string? a = bm.Metadata.Artist;
-                    string? t = bm.Metadata.Title;
-                    if (!string.IsNullOrWhiteSpace(a)) artist = a;
-                    if (!string.IsNullOrWhiteSpace(t)) title = t;
+                    string? filename = f.Filename;
+                    string? hash = f.File?.Hash;
+                    if (!string.IsNullOrWhiteSpace(filename) && !string.IsNullOrWhiteSpace(hash))
+                    {
+                        files.Add(new LazerFileEntry(filename, hash.Trim().ToLowerInvariant()));
+                    }
+                }
+
+                snapshot.BeatmapSets.Add(new LazerBeatmapSetInfo(id, onlineId, artist, title, isProtected, md5s, files));
+            }
+
+            foreach (dynamic sc in realm.DynamicApi.All("Score"))
+            {
+                bool deletePending = sc.DeletePending;
+                if (deletePending) continue;
+
+                string? bmInfoMd5 = sc.BeatmapInfo?.MD5Hash;
+                string bmHash = (!string.IsNullOrWhiteSpace(bmInfoMd5)
+                    ? bmInfoMd5
+                    : (string?)sc.BeatmapHash ?? string.Empty).Trim().ToLowerInvariant();
+                string scHash = ((string?)sc.Hash ?? string.Empty).Trim().ToLowerInvariant();
+                DateTimeOffset date = sc.Date;
+                long totalScore = (long)sc.TotalScore;
+                long? legacyScore = sc.LegacyTotalScore != null ? (long?)sc.LegacyTotalScore : null;
+                int maxCombo = (int)sc.MaxCombo;
+
+                var fileHashes = new List<string>();
+                foreach (dynamic f in sc.Files)
+                {
+                    string? fh = f.File?.Hash;
+                    if (!string.IsNullOrWhiteSpace(fh))
+                        fileHashes.Add(fh.Trim().ToLowerInvariant());
+                }
+
+                snapshot.Scores.Add(new LazerScoreInfo(bmHash, scHash, date.ToUniversalTime(), totalScore, legacyScore, maxCombo, fileHashes));
+            }
+
+            foreach (dynamic col in realm.DynamicApi.All("BeatmapCollection"))
+            {
+                string? name = col.Name;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                if (!snapshot.Collections.TryGetValue(name, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    snapshot.Collections[name] = set;
+                }
+
+                foreach (string h in col.BeatmapMD5Hashes)
+                {
+                    if (!string.IsNullOrWhiteSpace(h))
+                        set.Add(h.Trim().ToLowerInvariant());
                 }
             }
 
-            var files = new List<LazerFileEntry>();
-            foreach (dynamic f in set.Files)
-            {
-                string? filename = f.Filename;
-                string? hash = f.File?.Hash;
-                if (!string.IsNullOrWhiteSpace(filename) && !string.IsNullOrWhiteSpace(hash))
-                {
-                    files.Add(new LazerFileEntry(filename, hash));
-                }
-            }
-
-            snapshot.BeatmapSets.Add(new LazerBeatmapSetInfo(id, onlineId, artist, title, isProtected, md5s, files));
+            return snapshot;
         }
-
-        foreach (dynamic sc in realm.DynamicApi.All("Score"))
+        catch (RealmFileAccessErrorException ex)
         {
-            bool deletePending = sc.DeletePending;
-            if (deletePending) continue;
-
-            string? bmInfoMd5 = sc.BeatmapInfo?.MD5Hash;
-            string bmHash = (!string.IsNullOrWhiteSpace(bmInfoMd5)
-                ? bmInfoMd5
-                : (string?)sc.BeatmapHash ?? string.Empty).Trim().ToLowerInvariant();
-            string scHash = ((string?)sc.Hash ?? string.Empty).Trim().ToLowerInvariant();
-            DateTimeOffset date = sc.Date;
-            long totalScore = (long)sc.TotalScore;
-            long? legacyScore = sc.LegacyTotalScore != null ? (long?)sc.LegacyTotalScore : null;
-            int maxCombo = (int)sc.MaxCombo;
-
-            var fileHashes = new List<string>();
-            foreach (dynamic f in sc.Files)
-            {
-                string? fh = f.File?.Hash;
-                if (!string.IsNullOrWhiteSpace(fh))
-                    fileHashes.Add(fh.Trim().ToLowerInvariant());
-            }
-
-            snapshot.Scores.Add(new LazerScoreInfo(bmHash, scHash, date.ToUniversalTime(), totalScore, legacyScore, maxCombo, fileHashes));
+            throw new InvalidOperationException(
+                $"無法開啟 Lazer 資料庫 '{realmPath}'（可能正被 osu!lazer 鎖定），請先關閉 osu!lazer 後重試。",
+                ex);
         }
-
-        foreach (dynamic col in realm.DynamicApi.All("BeatmapCollection"))
-        {
-            string? name = col.Name;
-            if (string.IsNullOrWhiteSpace(name)) continue;
-
-            if (!snapshot.Collections.TryGetValue(name, out var set))
-            {
-                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                snapshot.Collections[name] = set;
-            }
-
-            foreach (string h in col.BeatmapMD5Hashes)
-            {
-                if (!string.IsNullOrWhiteSpace(h))
-                    set.Add(h.Trim().ToLowerInvariant());
-            }
-        }
-
-        return snapshot;
     }
 
     /// <summary>
@@ -196,6 +232,9 @@ public static class LazerDb
         string realmPath,
         Dictionary<string, HashSet<string>> mergedCollections)
     {
+        if (!File.Exists(realmPath))
+            throw new FileNotFoundException("找不到 client.realm。", realmPath);
+
         int addedCollections = 0;
         int addedHashes = 0;
 
@@ -207,44 +246,78 @@ public static class LazerDb
 
         using var realm = OpenRealmWithoutSyncContext(config);
 
-        // Safety pre-check: ensure BeatmapCollection schema matches expectations before writing
+        // Safety pre-check: ensure BeatmapCollection schema matches expected columns, types, and primary key before writing
         if (!realm.Schema.TryFindObjectSchema("BeatmapCollection", out var colSchema))
             throw new InvalidOperationException("client.realm 中找不到 BeatmapCollection 資料表，為保護資料庫已中止收藏夾寫入。");
 
-        string[] requiredProps = { "ID", "Name", "BeatmapMD5Hashes", "LastModified" };
-        foreach (var propName in requiredProps)
-        {
-            if (!colSchema.TryFindProperty(propName, out _))
-                throw new InvalidOperationException($"BeatmapCollection 缺少預期欄位 '{propName}'（可能為新版 Schema 變更），為保護資料庫已中止收藏夾寫入。");
-        }
+        if (!colSchema.TryFindProperty("ID", out var idProp)
+            || !idProp.IsPrimaryKey
+            || (idProp.Type & ~PropertyType.Nullable) != PropertyType.Guid)
+            throw new InvalidOperationException("BeatmapCollection 缺少預期欄位 'ID' 或型別／主鍵不符（可能為新版 Schema 變更），為保護資料庫已中止收藏夾寫入。");
+
+        if (!colSchema.TryFindProperty("Name", out var nameProp)
+            || (nameProp.Type & ~PropertyType.Nullable) != PropertyType.String)
+            throw new InvalidOperationException("BeatmapCollection 缺少預期欄位 'Name' 或型別不符（可能為新版 Schema 變更），為保護資料庫已中止收藏夾寫入。");
+
+        if (!colSchema.TryFindProperty("BeatmapMD5Hashes", out var hashesProp)
+            || (hashesProp.Type & ~PropertyType.Nullable) != (PropertyType.String | PropertyType.Array))
+            throw new InvalidOperationException("BeatmapCollection 缺少預期欄位 'BeatmapMD5Hashes' 或型別不符（可能為新版 Schema 變更），為保護資料庫已中止收藏夾寫入。");
+
+        if (!colSchema.TryFindProperty("LastModified", out var lastModProp)
+            || (lastModProp.Type & ~PropertyType.Nullable) != PropertyType.Date)
+            throw new InvalidOperationException("BeatmapCollection 缺少預期欄位 'LastModified' 或型別不符（可能為新版 Schema 變更），為保護資料庫已中止收藏夾寫入。");
 
         realm.Write(() =>
         {
             var existingByName = new Dictionary<string, IRealmObject>(StringComparer.Ordinal);
+            var existingHashesByName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
             foreach (var obj in realm.DynamicApi.All("BeatmapCollection"))
             {
                 dynamic dyn = obj;
-                string? name = dyn.Name;
-                if (!string.IsNullOrWhiteSpace(name) && !existingByName.ContainsKey(name))
+                string? existingName = dyn.Name;
+                if (string.IsNullOrWhiteSpace(existingName))
+                    continue;
+
+                existingByName.TryAdd(existingName, obj);
+                if (!existingHashesByName.TryGetValue(existingName, out var allHashesForName))
                 {
-                    existingByName[name] = obj;
+                    allHashesForName = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    existingHashesByName[existingName] = allHashesForName;
+                }
+
+                IList<string> existingList = dyn.BeatmapMD5Hashes;
+                foreach (string? existingHash in existingList)
+                {
+                    if (!string.IsNullOrWhiteSpace(existingHash))
+                        allHashesForName.Add(existingHash.Trim().ToLowerInvariant());
                 }
             }
 
-            foreach (var (name, targetHashes) in mergedCollections)
+            foreach (var (name, targetHashes) in mergedCollections.OrderBy(kv => kv.Key, StringComparer.Ordinal))
             {
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+
+                var normalizedTargetHashes = targetHashes
+                    .Where(h => !string.IsNullOrWhiteSpace(h))
+                    .Select(h => h.Trim().ToLowerInvariant())
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(h => h, StringComparer.Ordinal)
+                    .ToList();
+
                 if (existingByName.TryGetValue(name, out var existingObj))
                 {
                     dynamic dyn = existingObj;
                     IList<string> list = dyn.BeatmapMD5Hashes;
-                    var existingSet = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+                    var existingSet = existingHashesByName[name];
                     bool changed = false;
 
-                    foreach (var h in targetHashes)
+                    foreach (var h in normalizedTargetHashes)
                     {
                         if (existingSet.Add(h))
                         {
-                            list.Add(h.ToLowerInvariant());
+                            list.Add(h);
                             addedHashes++;
                             changed = true;
                         }
@@ -261,9 +334,9 @@ public static class LazerDb
                     created.Name = name;
                     created.LastModified = DateTimeOffset.UtcNow;
                     IList<string> list = created.BeatmapMD5Hashes;
-                    foreach (var h in targetHashes.OrderBy(x => x, StringComparer.Ordinal))
+                    foreach (var h in normalizedTargetHashes)
                     {
-                        list.Add(h.ToLowerInvariant());
+                        list.Add(h);
                         addedHashes++;
                     }
                     addedCollections++;

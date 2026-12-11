@@ -1,8 +1,8 @@
 using System.Text;
 using OsuDualSync;
 
-Console.OutputEncoding = Encoding.UTF8;
-Console.Title = "OsuDualSync - osu!stable <-> osu!lazer 雙向同步啟動器";
+try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+try { Console.Title = "OsuDualSync - osu!stable <-> osu!lazer 雙向同步啟動器"; } catch { }
 
 // Parse arguments
 var opts = CliOptions.Parse(args);
@@ -22,14 +22,13 @@ if (opts.ValidationError != null)
     return 2;
 }
 
-string baseDir = AppContext.BaseDirectory;
-string configPath = opts.CustomConfigPath ?? Path.Combine(baseDir, "config.json");
-var cfg = SyncConfig.LoadOrCreate(configPath);
-var state = SyncState.Load(cfg.StateFile, Console.Error.WriteLine);
-var engine = new SyncEngine(cfg);
-
 try
 {
+    string baseDir = AppContext.BaseDirectory;
+    string configPath = opts.CustomConfigPath ?? Path.Combine(baseDir, "config.json");
+    var cfg = SyncConfig.LoadOrCreate(configPath, Console.Error.WriteLine);
+    var state = SyncState.Load(cfg.StateFile, Console.Error.WriteLine);
+    var engine = new SyncEngine(cfg);
     if (opts.ResetSentReplays)
     {
         int count = state.ClearSentReplays();
@@ -99,7 +98,7 @@ try
         }
     }
 
-    if (args.Length == 0)
+    if (args.Length == 0 && !Console.IsInputRedirected)
     {
         Console.WriteLine("\n按任意鍵關閉視窗...");
         Console.ReadKey(true);
@@ -108,10 +107,10 @@ try
 }
 catch (Exception ex)
 {
-    Console.ForegroundColor = ConsoleColor.Red;
-    Console.WriteLine($"\n[錯誤] {ex.Message}");
-    Console.ResetColor();
-    if (args.Length == 0)
+    try { Console.ForegroundColor = ConsoleColor.Red; } catch { }
+    Console.Error.WriteLine($"\n[錯誤] {ex.Message}");
+    try { Console.ResetColor(); } catch { }
+    if (args.Length == 0 && !Console.IsInputRedirected)
     {
         Console.WriteLine("\n按任意鍵關閉視窗...");
         Console.ReadKey(true);

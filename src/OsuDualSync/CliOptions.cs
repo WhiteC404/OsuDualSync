@@ -60,6 +60,10 @@ public sealed record CliOptions(
                     {
                         validationError ??= $"不支援的 --launch 目標：{target}（僅支援 stable 或 lazer）";
                     }
+                    else if (launchTarget != null && !launchTarget.Equals(target, StringComparison.Ordinal))
+                    {
+                        validationError ??= $"重複且衝突的 --launch 目標：{launchTarget} 與 {target}";
+                    }
                     else
                     {
                         launchTarget = target;
@@ -76,6 +80,24 @@ public sealed record CliOptions(
                 {
                     customConfigPath = args[++i];
                 }
+            }
+            else
+            {
+                validationError ??= $"不支援的命令列參數：{arg}（請使用 --help 查看說明）";
+            }
+        }
+
+        if (validationError == null)
+        {
+            var actions = new List<string>();
+            if (dryRun) actions.Add("--dry-run");
+            if (syncOnly) actions.Add("--sync");
+            if (launchTarget != null) actions.Add($"--launch {launchTarget}");
+            if (testRealmWriteCopy) actions.Add("--test-realm-write-copy");
+
+            if (actions.Count > 1)
+            {
+                validationError = $"命令列參數衝突：{string.Join("、", actions)} 不可同時使用（請使用 --help 查看說明）";
             }
         }
 

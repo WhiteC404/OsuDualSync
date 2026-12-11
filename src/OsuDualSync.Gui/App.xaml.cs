@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace OsuDualSync.Gui;
 
@@ -11,7 +12,23 @@ public partial class App : Application
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AttachConsole(int dwProcessId);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(IntPtr hFile);
+
     private const int ATTACH_PARENT_PROCESS = -1;
+    private const int STD_OUTPUT_HANDLE = -11;
+    private const int STD_ERROR_HANDLE = -12;
+    private const uint FILE_TYPE_UNKNOWN = 0x0000;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
+
+    private bool _isHandlingUnhandledException;
 
     public static string GetExecutableDirectory()
     {
@@ -34,6 +51,7 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        DispatcherUnhandledException += App_DispatcherUnhandledException;
 
         var opts = CliOptions.Parse(e.Args);
         string configPath = ResolveConfigPath(opts);
@@ -47,11 +65,22 @@ public partial class App : Application
 
         if (opts.ValidationError != null)
         {
-            AttachParentConsoleIfNeeded();
+            var (_, hasErr) = AttachParentConsoleIfNeeded();
             try
             {
-                Console.Error.WriteLine(opts.ValidationError);
-                Console.Error.Flush();
+                if (hasErr)
+                {
+                    Console.Error.WriteLine(opts.ValidationError);
+                    Console.Error.Flush();
+                }
+                else
+                {
+                    MessageBox.Show(
+                        opts.ValidationError,
+                        "OsuDualSync 參數錯誤",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
             }
             finally
             {
@@ -82,24 +111,92 @@ public partial class App : Application
         }
     }
 
-    private static void AttachParentConsoleIfNeeded()
+    private void App_DispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        if (!Console.IsOutputRedirected || !Console.IsErrorRedirected)
+        if (_isHandlingUnhandledException)
+            return;
+
+        _isHandlingUnhandledException = true;
+        try
         {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+            MessageBox.Show(
+                $"發生未預期的錯誤：\n{e.Exception.Message}",
+                "OsuDualSync 錯誤",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            e.Handled = true;
+            if (MainWindow == null || !MainWindow.IsLoaded)
+            {
+                Shutdown(1);
+            }
         }
-        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        catch
+        {
+            // Fall through to default termination if dialog fails
+        }
+        finally
+        {
+            _isHandlingUnhandledException = false;
+        }
+    }
+
+    private static bool IsValidStdHandle(IntPtr handle)
+    {
+        return handle != IntPtr.Zero
+            && handle != InvalidHandleValue
+            && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+    }
+
+    private static (bool HasStdout, bool HasStderr) AttachParentConsoleIfNeeded()
+    {
+        // Must inspect raw Win32 handles BEFORE touching Console.* because in a WinExe
+        // Console.IsOutputRedirected returns true when GetStdHandle is 0 (unattached).
+        IntPtr origOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        IntPtr origErr = GetStdHandle(STD_ERROR_HANDLE);
+        bool outValid = IsValidStdHandle(origOut);
+        bool errValid = IsValidStdHandle(origErr);
+
+        if (!outValid || !errValid)
+        {
+            if (AttachConsole(ATTACH_PARENT_PROCESS))
+            {
+                // Preserve individually redirected handles so e.g. `> out.txt` isn't clobbered.
+                if (outValid)
+                    SetStdHandle(STD_OUTPUT_HANDLE, origOut);
+                if (errValid)
+                    SetStdHandle(STD_ERROR_HANDLE, origErr);
+
+                outValid = IsValidStdHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+                errValid = IsValidStdHandle(GetStdHandle(STD_ERROR_HANDLE));
+            }
+        }
+
+        if (outValid || errValid)
+        {
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        }
+
+        return (outValid, errValid);
     }
 
     private static int RunCliMode(string configPath, CliOptions opts)
     {
-        AttachParentConsoleIfNeeded();
+        var (hasOut, hasErr) = AttachParentConsoleIfNeeded();
 
         try
         {
             if (opts.ShowHelp)
             {
-                CliOptions.PrintHelp(Console.Out, isGuiBinary: true);
+                if (hasOut)
+                {
+                    CliOptions.PrintHelp(Console.Out, isGuiBinary: true);
+                }
+                else
+                {
+                    using var sw = new StringWriter();
+                    CliOptions.PrintHelp(sw, isGuiBinary: true);
+                    MessageBox.Show(sw.ToString(), "OsuDualSync 使用說明", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
                 return 0;
             }
 
@@ -133,7 +230,14 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[錯誤] {ex.Message}");
+            if (hasErr)
+            {
+                Console.Error.WriteLine($"[錯誤] {ex.Message}");
+            }
+            else
+            {
+                MessageBox.Show(ex.Message, "OsuDualSync 錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
             return 1;
         }
         finally

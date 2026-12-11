@@ -22,7 +22,7 @@ public sealed record StableScoreEntry(
     string PlayerName,
     string ReplayMd5,
     int TotalScore,
-    short MaxCombo,
+    int MaxCombo,
     int Mods,
     long TimestampTicks,
     long OnlineScoreId);
@@ -36,7 +36,7 @@ public sealed record StableReplayHeader(
     string PlayerName,
     string ReplayMd5,
     int TotalScore,
-    short MaxCombo,
+    int MaxCombo,
     int Mods,
     long TimestampTicks,
     DateTimeOffset TimestampUtc);
@@ -267,13 +267,17 @@ public static class StableDb
                 _ = br.ReadInt16(); // katu
                 _ = br.ReadInt16(); // miss
                 int totalScore = br.ReadInt32();
-                short maxCombo = br.ReadInt16();
+                int maxCombo = br.ReadUInt16();
                 _ = br.ReadBoolean(); // perfect
                 int mods = br.ReadInt32();
                 _ = ReadOsuString(br); // empty
                 long ticks = br.ReadInt64();
                 _ = br.ReadInt32(); // replay byte length (-1)
-                long onlineScoreId = br.ReadInt64();
+                long onlineScoreId = scoreVersion >= 20140721
+                    ? br.ReadInt64()
+                    : scoreVersion >= 20121008
+                        ? br.ReadInt32()
+                        : 0L;
                 if ((mods & (1 << 23)) != 0)
                     _ = br.ReadDouble(); // Target Practice additional mod info
 
@@ -331,24 +335,49 @@ public static class StableDb
 
     public static void WriteCollectionDb(string collectionDbPath, int version, Dictionary<string, HashSet<string>> collections)
     {
-        var tempPath = collectionDbPath + ".tmp";
-        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
-        {
-            bw.Write(version);
-            bw.Write(collections.Count);
-            foreach (var (name, hashes) in collections.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            {
-                WriteOsuString(bw, name);
-                bw.Write(hashes.Count);
-                foreach (var hash in hashes.OrderBy(h => h, StringComparer.Ordinal))
-                {
-                    WriteOsuString(bw, hash.ToLowerInvariant());
-                }
-            }
-        }
+        string? dir = Path.GetDirectoryName(collectionDbPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
 
-        File.Move(tempPath, collectionDbPath, overwrite: true);
+        var tempPath = $"{collectionDbPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
+            {
+                bw.Write(version);
+                bw.Write(collections.Count);
+                foreach (var (name, hashes) in collections.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    var normalizedHashes = hashes
+                        .Where(h => !string.IsNullOrWhiteSpace(h))
+                        .Select(h => h.Trim().ToLowerInvariant())
+                        .Distinct(StringComparer.Ordinal)
+                        .OrderBy(h => h, StringComparer.Ordinal)
+                        .ToList();
+
+                    WriteOsuString(bw, name);
+                    bw.Write(normalizedHashes.Count);
+                    foreach (var hash in normalizedHashes)
+                    {
+                        WriteOsuString(bw, hash);
+                    }
+                }
+
+                bw.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, collectionDbPath, overwrite: true);
+        }
+        catch
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+            throw;
+        }
     }
 
     public static List<StableReplayHeader> ScanReplays(string dataRDir)
@@ -421,7 +450,7 @@ public static class StableDb
         _ = br.ReadInt16(); // katu
         _ = br.ReadInt16(); // miss
         int totalScore = br.ReadInt32();
-        short maxCombo = br.ReadInt16();
+        int maxCombo = br.ReadUInt16();
         _ = br.ReadBoolean(); // perfect
         int mods = br.ReadInt32();
         _ = ReadOsuString(br); // life bar

@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace OsuDualSync;
 
@@ -56,6 +59,8 @@ public sealed class SyncPlan
 
 public sealed class SyncEngine
 {
+    private static readonly Regex BackupSlotDirPattern = new(@"^\d{8}_\d{6}_\d{3}(_\d{3})?$", RegexOptions.Compiled);
+
     private readonly SyncConfig _cfg;
     private readonly Action<string> _log;
     private readonly Action<string, double?>? _progress;
@@ -69,6 +74,104 @@ public sealed class SyncEngine
 
     private void Log(string message) => _log(message);
     private void ReportProgress(string status, double? ratio = null) => _progress?.Invoke(status, ratio);
+
+    private void EnsureOsuNotRunning()
+    {
+        if (IsOsuRunning(_cfg))
+            throw new InvalidOperationException("偵測到 osu! 正在執行！為保護資料庫安全，請先關閉 osu!stable 與 osu!lazer 再執行同步。");
+    }
+
+    private IDisposable AcquireSyncMutex()
+    {
+        string normStable = NormalizePathForMutex(_cfg.StableDir);
+        string normLazer = NormalizePathForMutex(_cfg.LazerDataDir);
+        string keyMaterial = (normStable.Length > 0 || normLazer.Length > 0)
+            ? $"{normStable}|{normLazer}"
+            : NormalizePathForMutex(_cfg.StateFile);
+
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyMaterial)))[..16];
+        string mutexName = $@"Local\OsuDualSync_Lock_{hash}";
+
+        var mutex = new Mutex(initiallyOwned: false, name: mutexName);
+        bool acquired = false;
+        try
+        {
+            try
+            {
+                acquired = mutex.WaitOne(0);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+
+            if (!acquired)
+            {
+                mutex.Dispose();
+                throw new InvalidOperationException("偵測到另一個 OsuDualSync 正在執行同步作業，請稍候完成後再試。");
+            }
+
+            return new MutexLease(mutex);
+        }
+        catch
+        {
+            if (acquired)
+                try { mutex.ReleaseMutex(); } catch { }
+            mutex.Dispose();
+            throw;
+        }
+    }
+
+    private static string NormalizePathForMutex(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        try
+        {
+            return Path.GetFullPath(path)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .ToLowerInvariant();
+        }
+        catch
+        {
+            return path.Trim().ToLowerInvariant();
+        }
+    }
+
+    private sealed class MutexLease : IDisposable
+    {
+        private Mutex? _mutex;
+        public MutexLease(Mutex mutex) => _mutex = mutex;
+
+        public void Dispose()
+        {
+            var m = Interlocked.Exchange(ref _mutex, null);
+            if (m == null) return;
+            try { m.ReleaseMutex(); } catch { }
+            m.Dispose();
+        }
+    }
+
+    private static bool TryResolveContainedPath(
+        string baseDir,
+        string fullBaseRootWithSep,
+        string relativePath,
+        out string fullPath)
+    {
+        fullPath = string.Empty;
+        try
+        {
+            string resolved = Path.GetFullPath(Path.Combine(baseDir, relativePath))
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!resolved.StartsWith(fullBaseRootWithSep, StringComparison.OrdinalIgnoreCase))
+                return false;
+            fullPath = resolved;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
 
     public static HashSet<string> GetMonitoredOsuProcessNames(SyncConfig? cfg = null)
     {
@@ -131,30 +234,63 @@ public sealed class SyncEngine
         Action<string> write = log ?? Console.WriteLine;
         write("[驗證] 複製 client.realm 到暫存檔測試動態收藏夾寫入...");
         string src = Path.Combine(cfg.LazerDataDir, "client.realm");
+        if (!File.Exists(src))
+            throw new FileNotFoundException($"找不到 lazer 資料庫：{src}", src);
+
         string tmp = Path.Combine(Path.GetTempPath(), $"osudualsync_writetest_{Guid.NewGuid():N}.realm");
         File.Copy(src, tmp, overwrite: true);
         try
         {
             var schemaBefore = LazerDb.ProbeOnDiskSchemaVersion(tmp);
+            if (schemaBefore is null)
+                throw new InvalidOperationException("無法透過探針讀取寫入前的 client.realm SchemaVersion（可能因 Realm 套件內部 API 變更），驗證失敗！");
+
             var before = LazerDb.ReadSnapshot(tmp);
             var (_, stableCols) = StableDb.ReadCollectionDb(Path.Combine(cfg.StableDir, "collection.db"));
             var merged = MergeCollections(stableCols, before.Collections, true, true).Merged;
 
-            write($"       寫入前 SchemaVersion = {schemaBefore?.ToString() ?? "未知"}, Collections = {before.Collections.Count}");
+            write($"       寫入前 SchemaVersion = {schemaBefore.Value}, Collections = {before.Collections.Count}");
 
             var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(tmp, merged);
 
+            string? syntheticProbeCol = null;
+            string? syntheticProbeMd5 = null;
+            if (addedCols == 0 && addedHashes == 0)
+            {
+                syntheticProbeCol = $"__OsuDualSync_WriteProbe_{Guid.NewGuid():N}";
+                syntheticProbeMd5 = Guid.NewGuid().ToString("N");
+                var probeMerged = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+                {
+                    [syntheticProbeCol] = new(StringComparer.OrdinalIgnoreCase) { syntheticProbeMd5 }
+                };
+                var (probeCols, probeHashes) = LazerDb.MergeCollectionsToRealm(tmp, probeMerged);
+                if (probeCols != 1 || probeHashes != 1)
+                    throw new InvalidOperationException($"暫存副本合成探針寫入異常：預期 +1 收藏夾/+1 首，實際 +{probeCols}/+{probeHashes}。");
+                write($"[驗證結果] 雙邊收藏夾原本已一致，已於暫存副本執行合成探針寫入（+{probeCols} 個收藏夾, +{probeHashes} 首）。");
+            }
+            else
+            {
+                write($"[驗證結果] 寫入暫存副本成功：+{addedCols} 個收藏夾, +{addedHashes} 首。");
+            }
+
             var schemaAfter = LazerDb.ProbeOnDiskSchemaVersion(tmp);
+            if (schemaAfter is null)
+                throw new InvalidOperationException("無法透過探針讀取寫入後的 client.realm SchemaVersion（可能因 Realm 套件內部 API 變更），驗證失敗！");
+
             var after = LazerDb.ReadSnapshot(tmp);
 
-            write($"[驗證結果] 寫入暫存副本成功：+{addedCols} 個收藏夾, +{addedHashes} 首。");
-            write($"           寫入後 SchemaVersion = {schemaAfter?.ToString() ?? "未知"}");
+            write($"           寫入後 SchemaVersion = {schemaAfter.Value}");
             write($"           重開驗證：BeatmapSet={after.BeatmapSets.Count}, Score={after.Scores.Count}, Collections={after.Collections.Count}");
 
             if (schemaBefore != schemaAfter)
                 throw new InvalidOperationException($"SchemaVersion 發生非預期變化：{schemaBefore} -> {schemaAfter}！");
             if (before.BeatmapSets.Count != after.BeatmapSets.Count || before.Scores.Count != after.Scores.Count)
                 throw new InvalidOperationException("BeatmapSet 或 Score 數量在寫入後發生異常變動！");
+            if (syntheticProbeCol != null && syntheticProbeMd5 != null)
+            {
+                if (!after.Collections.TryGetValue(syntheticProbeCol, out var probeSet) || !probeSet.Contains(syntheticProbeMd5))
+                    throw new InvalidOperationException("暫存副本合成探針寫入後重開未讀回預期收藏夾資料，驗證失敗！");
+            }
 
             write("[驗證通過] SchemaVersion 與所有資料表紀錄完全一致，未破壞資料庫結構。");
         }
@@ -229,9 +365,7 @@ public sealed class SyncEngine
                 if (state.LazerSetToStableFolder.TryGetValue(set.Id.ToString(), out var prevEntry)
                     && !string.IsNullOrWhiteSpace(prevEntry))
                 {
-                    string prevPath = Path.GetFullPath(Path.Combine(songsDir, prevEntry))
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (prevPath.StartsWith(fullSongsRoot, StringComparison.OrdinalIgnoreCase)
+                    if (TryResolveContainedPath(songsDir, fullSongsRoot, prevEntry, out var prevPath)
                         && (Directory.Exists(prevPath) || File.Exists(prevPath)))
                         continue;
                 }
@@ -251,10 +385,8 @@ public sealed class SyncEngine
             var queuedOnlineSetIds = new HashSet<int>();
             foreach (var grp in stableGroups)
             {
-                var fullFolder = Path.GetFullPath(Path.Combine(songsDir, grp.Key))
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (!fullFolder.StartsWith(fullSongsRoot, StringComparison.OrdinalIgnoreCase))
-                    continue; // path traversal guard
+                if (!TryResolveContainedPath(songsDir, fullSongsRoot, grp.Key, out var fullFolder))
+                    continue; // path traversal / invalid path guard
                 if (!Directory.Exists(fullFolder)) continue;
 
                 var hashes = grp.Select(g => g.Md5Hash).Where(h => !string.IsNullOrEmpty(h)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -395,9 +527,10 @@ public sealed class SyncEngine
             {
                 int sCount = stableCols.TryGetValue(name, out var s) ? s.Count : 0;
                 int lCount = lazer.Collections.TryGetValue(name, out var l) ? l.Count : 0;
+                bool syncThisToLazer = _cfg.SyncCollectionsStableToLazer && !string.IsNullOrWhiteSpace(name);
                 int addS = _cfg.SyncCollectionsLazerToStable ? unionSet.Count - sCount : 0;
-                int addL = _cfg.SyncCollectionsStableToLazer ? unionSet.Count - lCount : 0;
-                if (addS > 0 || addL > 0 || (_cfg.SyncCollectionsLazerToStable && !stableCols.ContainsKey(name)) || (_cfg.SyncCollectionsStableToLazer && !lazer.Collections.ContainsKey(name)))
+                int addL = syncThisToLazer ? unionSet.Count - lCount : 0;
+                if (addS > 0 || addL > 0 || (_cfg.SyncCollectionsLazerToStable && !stableCols.ContainsKey(name)) || (syncThisToLazer && !lazer.Collections.ContainsKey(name)))
                 {
                     plan.CollectionDiffNotes.Add($"[{name}] Stable:{sCount}->{sCount + addS}, Lazer:{lCount}->{lCount + addL}");
                 }
@@ -493,7 +626,7 @@ public sealed class SyncEngine
                 hashesAddedToStable += union.Count - sSet.Count;
             }
 
-            if (syncStableToLazer)
+            if (syncStableToLazer && !string.IsNullOrWhiteSpace(name))
             {
                 if (!lazerCols.ContainsKey(name)) addedToLazer++;
                 hashesAddedToLazer += union.Count - lSet.Count;
@@ -574,8 +707,8 @@ public sealed class SyncEngine
             return lazerImportQueue;
         }
 
-        if (IsOsuRunning(_cfg))
-            throw new InvalidOperationException("偵測到 osu! 正在執行！為保護資料庫安全，請先關閉 osu!stable 與 osu!lazer 再執行同步。");
+        using var syncLock = AcquireSyncMutex();
+        EnsureOsuNotRunning();
 
         // Reclaim stale .osz files from previous runs whenever osu! is closed (including --launch stable)
         CleanOldStaging();
@@ -590,174 +723,225 @@ public sealed class SyncEngine
             CreateDatabaseBackup(willWriteStableCol, willWriteLazerCol);
         }
 
-        // 1. Lazer -> Stable beatmaps (Hardlink or .osz)
-        if (plan.LazerSetsToHardlinkToStable.Count > 0)
+        bool stateDirty = false;
+        bool succeeded = false;
+        try
         {
-            string songsDir = Path.Combine(_cfg.StableDir, "Songs");
-            Directory.CreateDirectory(songsDir);
-
-            if (_cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz)
+            // 1. Lazer -> Stable beatmaps (Hardlink or .osz)
+            if (plan.LazerSetsToHardlinkToStable.Count > 0)
             {
-                int exportedSets = 0, skippedEmptySets = 0, addedFiles = 0, missingFiles = 0;
-                int total = plan.LazerSetsToHardlinkToStable.Count;
-                Log($"[執行] 正在匯出 {total} 套譜面為 .osz 至 Stable Songs 目錄 ...");
+                string songsDir = Path.Combine(_cfg.StableDir, "Songs");
+                Directory.CreateDirectory(songsDir);
 
-                for (int i = 0; i < total; i++)
+                if (_cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz)
                 {
-                    var set = plan.LazerSetsToHardlinkToStable[i];
-                    ReportProgress($"正在匯出 Stable .osz ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
+                    int exportedSets = 0, skippedEmptySets = 0, addedFiles = 0, missingFiles = 0;
+                    int total = plan.LazerSetsToHardlinkToStable.Count;
+                    Log($"[執行] 正在匯出 {total} 套譜面為 .osz 至 Stable Songs 目錄 ...");
 
-                    var (oszName, added, missing) = ExportLazerSetAsOsz(set, _cfg.LazerDataDir, songsDir);
-                    addedFiles += added;
-                    missingFiles += missing;
-                    if (added > 0 && !string.IsNullOrEmpty(oszName))
+                    for (int i = 0; i < total; i++)
                     {
-                        exportedSets++;
-                        state.LazerSetToStableFolder[set.Id.ToString()] = oszName;
-                    }
-                    else
-                    {
-                        skippedEmptySets++;
-                        Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 無可用檔案（缺檔 {missing}），已略過且未寫入同步紀錄。");
-                    }
-                }
+                        var set = plan.LazerSetsToHardlinkToStable[i];
+                        ReportProgress($"正在匯出 Stable .osz ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
 
-                Log($"       完成！匯出 {exportedSets} 個 .osz（共 {addedFiles} 檔" +
-                    (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
-                    (skippedEmptySets > 0 ? $"，略過全缺檔 {skippedEmptySets} 套" : "") +
-                    "）。開啟 Stable 時將自動解壓匯入（免按 F5）。");
-            }
-            else
-            {
-                int hardlinkedFiles = 0, copiedFiles = 0, missingFiles = 0, skippedEmptySets = 0;
-                int total = plan.LazerSetsToHardlinkToStable.Count;
-
-                Log($"[執行] 正在透過 NTFS 硬連結同步 {total} 套譜面到 Stable ...");
-                for (int i = 0; i < total; i++)
-                {
-                    var set = plan.LazerSetsToHardlinkToStable[i];
-                    ReportProgress($"正在建立硬連結 ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
-
-                    string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
-                    string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}");
-                    string targetDir = Path.Combine(songsDir, baseName);
-                    int suffix = 1;
-                    while (Directory.Exists(targetDir))
-                    {
-                        targetDir = Path.Combine(songsDir, $"{baseName} ({suffix++})");
-                    }
-
-                    string fullTargetRoot = Path.GetFullPath(targetDir) + Path.DirectorySeparatorChar;
-                    int setFilesAdded = 0;
-                    int setMissing = 0;
-                    foreach (var f in set.Files)
-                    {
-                        string src = LazerDb.GetHashedFilePath(_cfg.LazerDataDir, f.FileHash);
-                        if (!File.Exists(src))
+                        var (oszName, added, missing) = ExportLazerSetAsOsz(set, _cfg.LazerDataDir, songsDir);
+                        addedFiles += added;
+                        missingFiles += missing;
+                        if (added > 0 && !string.IsNullOrEmpty(oszName))
                         {
-                            missingFiles++;
-                            setMissing++;
-                            continue;
+                            exportedSets++;
+                            state.LazerSetToStableFolder[set.Id.ToString()] = oszName;
+                            stateDirty = true;
+                        }
+                        else
+                        {
+                            skippedEmptySets++;
+                            Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 無可用檔案（缺檔 {missing}），已略過且未寫入同步紀錄。");
+                        }
+                    }
+
+                    Log($"       完成！匯出 {exportedSets} 個 .osz（共 {addedFiles} 檔" +
+                        (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
+                        (skippedEmptySets > 0 ? $"，略過全缺檔 {skippedEmptySets} 套" : "") +
+                        "）。開啟 Stable 時將自動解壓匯入（免按 F5）。");
+                }
+                else
+                {
+                    int hardlinkedFiles = 0, copiedFiles = 0, missingFiles = 0, skippedEmptySets = 0;
+                    int total = plan.LazerSetsToHardlinkToStable.Count;
+
+                    Log($"[執行] 正在透過 NTFS 硬連結同步 {total} 套譜面到 Stable ...");
+                    for (int i = 0; i < total; i++)
+                    {
+                        var set = plan.LazerSetsToHardlinkToStable[i];
+                        ReportProgress($"正在建立硬連結 ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
+
+                        string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
+                        string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}");
+                        string targetDir = Path.Combine(songsDir, baseName);
+                        int suffix = 1;
+                        while (Directory.Exists(targetDir) || File.Exists(targetDir))
+                        {
+                            targetDir = Path.Combine(songsDir, $"{baseName} ({suffix++})");
                         }
 
-                        string relativePath = f.Filename.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-                        string dest = Path.GetFullPath(Path.Combine(targetDir, relativePath))
-                            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                        if (!dest.StartsWith(fullTargetRoot, StringComparison.OrdinalIgnoreCase))
-                            continue; // path traversal guard
+                        string fullTargetRoot = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                                                + Path.DirectorySeparatorChar;
+                        int setFilesAdded = 0;
+                        int setMissing = 0;
+                        var addedDestPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                        if (HardlinkHelper.LinkOrCopy(src, dest)) hardlinkedFiles++;
-                        else copiedFiles++;
-                        setFilesAdded++;
+                        foreach (var f in set.Files)
+                        {
+                            string src;
+                            try
+                            {
+                                src = LazerDb.GetHashedFilePath(_cfg.LazerDataDir, f.FileHash);
+                            }
+                            catch (ArgumentException)
+                            {
+                                missingFiles++;
+                                setMissing++;
+                                Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 包含無效檔案雜湊，已略過：{f.Filename}");
+                                continue;
+                            }
+
+                            if (!File.Exists(src))
+                            {
+                                missingFiles++;
+                                setMissing++;
+                                continue;
+                            }
+
+                            if (!HardlinkHelper.TrySanitizeRelativePath(f.Filename, out var sanitizedRel))
+                                continue; // invalid/traversal filename guard
+
+                            if (!TryResolveContainedPath(targetDir, fullTargetRoot, sanitizedRel, out var dest))
+                                continue; // path traversal guard
+
+                            if (!addedDestPaths.Add(dest))
+                                continue; // deduplicate case-colliding entries on Windows
+
+                            if (Directory.Exists(dest))
+                            {
+                                Log($"       [警告] 譜面 [{set.OnlineId}] 目標路徑與既有目錄衝突，已略過：{sanitizedRel}");
+                                continue;
+                            }
+
+                            if (HardlinkHelper.LinkOrCopy(src, dest)) hardlinkedFiles++;
+                            else copiedFiles++;
+                            setFilesAdded++;
+                        }
+
+                        if (setFilesAdded > 0)
+                        {
+                            state.LazerSetToStableFolder[set.Id.ToString()] = Path.GetFileName(targetDir);
+                            stateDirty = true;
+                        }
+                        else
+                        {
+                            skippedEmptySets++;
+                            if (Directory.Exists(targetDir))
+                                try { Directory.Delete(targetDir, recursive: true); } catch { }
+                            Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 無可用檔案（缺檔 {setMissing}），已略過且未寫入同步紀錄。");
+                        }
                     }
 
-                    if (setFilesAdded > 0)
-                    {
-                        state.LazerSetToStableFolder[set.Id.ToString()] = Path.GetFileName(targetDir);
-                    }
-                    else
-                    {
-                        skippedEmptySets++;
-                        if (Directory.Exists(targetDir))
-                            try { Directory.Delete(targetDir, recursive: true); } catch { }
-                        Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 無可用檔案（缺檔 {setMissing}），已略過且未寫入同步紀錄。");
-                    }
+                    Log($"       完成！硬連結 {hardlinkedFiles} 檔，備援複製 {copiedFiles} 檔" +
+                        (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
+                        (skippedEmptySets > 0 ? $"，略過全缺檔 {skippedEmptySets} 套" : "") +
+                        "。（開啟 Stable 後若新圖未顯示，請按 F5 重新整理）");
                 }
-
-                Log($"       完成！硬連結 {hardlinkedFiles} 檔，備援複製 {copiedFiles} 檔" +
-                    (missingFiles > 0 ? $"，缺檔 {missingFiles}" : "") +
-                    (skippedEmptySets > 0 ? $"，略過全缺檔 {skippedEmptySets} 套" : "") +
-                    "。（開啟 Stable 後若新圖未顯示，請按 F5 重新整理）");
             }
-        }
 
-        // 2 & 3. Stable -> Lazer (.osz staging & .osr queue)
-        if (stageForLazer)
-        {
-            if (plan.StableFoldersToPackForLazer.Count > 0)
+            // 2 & 3. Stable -> Lazer (.osz staging & .osr queue)
+            if (stageForLazer)
             {
-                Directory.CreateDirectory(_cfg.StagingDir);
-                int total = plan.StableFoldersToPackForLazer.Count;
-                Log($"[執行] 正在打包 {total} 套 Stable 譜面為 .osz 供 Lazer 匯入 ...");
-
-                for (int i = 0; i < total; i++)
+                if (plan.StableFoldersToPackForLazer.Count > 0)
                 {
-                    var folder = plan.StableFoldersToPackForLazer[i];
-                    ReportProgress($"正在打包 Lazer 匯入譜面 ({i + 1}/{total})...", 0.55 + 0.20 * (i + 1) / total);
+                    Directory.CreateDirectory(_cfg.StagingDir);
+                    int total = plan.StableFoldersToPackForLazer.Count;
+                    Log($"[執行] 正在打包 {total} 套 Stable 譜面為 .osz 供 Lazer 匯入 ...");
 
-                    string baseZip = HardlinkHelper.SanitizeFileName(folder.FolderName, 100);
-                    string oszPath = Path.Combine(_cfg.StagingDir, baseZip + ".osz");
-                    int suffix = 1;
-                    while (File.Exists(oszPath))
+                    for (int i = 0; i < total; i++)
                     {
-                        oszPath = Path.Combine(_cfg.StagingDir, $"{baseZip}_{suffix++}.osz");
+                        var folder = plan.StableFoldersToPackForLazer[i];
+                        ReportProgress($"正在打包 Lazer 匯入譜面 ({i + 1}/{total})...", 0.55 + 0.20 * (i + 1) / total);
+
+                        string baseZip = HardlinkHelper.SanitizeFileName(folder.FolderName, 100);
+                        string oszPath = Path.Combine(_cfg.StagingDir, baseZip + ".osz");
+                        int suffix = 1;
+                        while (File.Exists(oszPath) || Directory.Exists(oszPath))
+                        {
+                            oszPath = Path.Combine(_cfg.StagingDir, $"{baseZip}_{suffix++}.osz");
+                        }
+
+                        ZipFile.CreateFromDirectory(folder.FullPath, oszPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
+                        plan.PackedFolderOszPaths[folder.FolderName] = oszPath;
+                        lazerImportQueue.Add(oszPath);
                     }
-
-                    ZipFile.CreateFromDirectory(folder.FullPath, oszPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
-                    plan.PackedFolderOszPaths[folder.FolderName] = oszPath;
-                    lazerImportQueue.Add(oszPath);
+                    Log($"       已打包 {lazerImportQueue.Count} 個 .osz 至 {_cfg.StagingDir}");
                 }
-                Log($"       已打包 {lazerImportQueue.Count} 個 .osz 至 {_cfg.StagingDir}");
-            }
 
-            if (plan.StableReplaysToImportToLazer.Count > 0)
-            {
-                Log($"[執行] 已排入 {plan.StableReplaysToImportToLazer.Count} 筆 Stable 重播 (.osr) 供 Lazer 啟動時匯入。");
-                foreach (var rep in plan.StableReplaysToImportToLazer)
+                if (plan.StableReplaysToImportToLazer.Count > 0)
                 {
-                    lazerImportQueue.Add(rep.FilePath);
+                    Log($"[執行] 已排入 {plan.StableReplaysToImportToLazer.Count} 筆 Stable 重播 (.osr) 供 Lazer 啟動時匯入。");
+                    foreach (var rep in plan.StableReplaysToImportToLazer)
+                    {
+                        lazerImportQueue.Add(rep.FilePath);
+                    }
+                }
+            }
+
+            // 4. Collections Lazer -> Stable
+            if (willWriteStableCol)
+            {
+                EnsureOsuNotRunning();
+                ReportProgress("正在更新 Stable 收藏夾...", 0.82);
+                string colDbPath = Path.Combine(_cfg.StableDir, "collection.db");
+                StableDb.WriteCollectionDb(colDbPath, plan.StableCollectionVersion, plan.MergedCollections);
+                Log($"[執行] 已更新 Stable collection.db（+{plan.CollectionsAddedToStable} 資料夾, +{plan.CollectionHashesAddedToStable} 首）。");
+            }
+
+            // 5. Collections Stable -> Lazer
+            if (willWriteLazerCol)
+            {
+                EnsureOsuNotRunning();
+                ReportProgress("正在更新 Lazer 收藏夾...", 0.92);
+                string realmPath = Path.Combine(_cfg.LazerDataDir, "client.realm");
+                var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, plan.MergedCollections);
+                Log($"[執行] 已安全寫入 Lazer client.realm 收藏夾（+{addedCols} 資料夾, +{addedHashes} 首）。");
+            }
+
+            // Prune retry tracking for replays that are now verified present in client.realm
+            foreach (var verifiedSha in plan.VerifiedReplaySha256InLazer)
+            {
+                if (state.SentReplaySha256.Remove(verifiedSha))
+                    stateDirty = true;
+                if (state.ReplaySendAttempts.Remove(verifiedSha))
+                    stateDirty = true;
+            }
+
+            state.Save(_cfg.StateFile);
+            stateDirty = false;
+            succeeded = true;
+            ReportProgress("同步作業完成", 1.0);
+            return lazerImportQueue;
+        }
+        finally
+        {
+            if (!succeeded && stateDirty)
+            {
+                try
+                {
+                    state.Save(_cfg.StateFile);
+                }
+                catch (Exception saveEx)
+                {
+                    Log($"[警告] 發生錯誤後儲存部分同步狀態失敗：{saveEx.Message}");
                 }
             }
         }
-
-        // 4. Collections Lazer -> Stable
-        if (willWriteStableCol)
-        {
-            ReportProgress("正在更新 Stable 收藏夾...", 0.82);
-            string colDbPath = Path.Combine(_cfg.StableDir, "collection.db");
-            StableDb.WriteCollectionDb(colDbPath, plan.StableCollectionVersion, plan.MergedCollections);
-            Log($"[執行] 已更新 Stable collection.db（+{plan.CollectionsAddedToStable} 資料夾, +{plan.CollectionHashesAddedToStable} 首）。");
-        }
-
-        // 5. Collections Stable -> Lazer
-        if (willWriteLazerCol)
-        {
-            ReportProgress("正在更新 Lazer 收藏夾...", 0.92);
-            string realmPath = Path.Combine(_cfg.LazerDataDir, "client.realm");
-            var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, plan.MergedCollections);
-            Log($"[執行] 已安全寫入 Lazer client.realm 收藏夾（+{addedCols} 資料夾, +{addedHashes} 首）。");
-        }
-
-        // Prune retry tracking for replays that are now verified present in client.realm
-        foreach (var verifiedSha in plan.VerifiedReplaySha256InLazer)
-        {
-            state.SentReplaySha256.Remove(verifiedSha);
-            state.ReplaySendAttempts.Remove(verifiedSha);
-        }
-
-        state.Save(_cfg.StateFile);
-        ReportProgress("同步作業完成", 1.0);
-        return lazerImportQueue;
     }
 
     /// <summary>
@@ -775,45 +959,59 @@ public sealed class SyncEngine
         string baseName = HardlinkHelper.SanitizeFileName($"{prefix} {set.Artist} - {set.Title}", 110);
         string oszPath = Path.Combine(targetSongsDir, baseName + ".osz");
         int suffix = 1;
-        while (File.Exists(oszPath))
+        while (File.Exists(oszPath) || Directory.Exists(oszPath))
         {
             oszPath = Path.Combine(targetSongsDir, $"{baseName} ({suffix++}).osz");
         }
 
-        string tempPath = oszPath + ".tmp";
+        string tempPath = $"{oszPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         int addedFiles = 0;
         int missingFiles = 0;
-        string virtualRoot = Path.GetFullPath(Path.Combine(targetSongsDir, "__osz_root__")) + Path.DirectorySeparatorChar;
+        string virtualRoot = Path.GetFullPath(Path.Combine(targetSongsDir, "__osz_root__"))
+                                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                             + Path.DirectorySeparatorChar;
 
         try
         {
-            using (var zip = ZipFile.Open(tempPath, ZipArchiveMode.Create))
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
-                var addedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var f in set.Files)
+                using (var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
                 {
-                    string src = LazerDb.GetHashedFilePath(lazerDataDir, f.FileHash);
-                    if (!File.Exists(src))
+                    var addedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var f in set.Files)
                     {
-                        missingFiles++;
-                        continue;
+                        string src;
+                        try
+                        {
+                            src = LazerDb.GetHashedFilePath(lazerDataDir, f.FileHash);
+                        }
+                        catch (ArgumentException)
+                        {
+                            missingFiles++;
+                            continue;
+                        }
+
+                        if (!File.Exists(src))
+                        {
+                            missingFiles++;
+                            continue;
+                        }
+
+                        string normalizedWin = f.Filename
+                            .Replace('/', Path.DirectorySeparatorChar)
+                            .TrimStart(Path.DirectorySeparatorChar);
+                        if (!TryResolveContainedPath(virtualRoot, virtualRoot, normalizedWin, out var resolved))
+                            continue; // path traversal / invalid path guard
+
+                        string entryName = resolved[virtualRoot.Length..].Replace(Path.DirectorySeparatorChar, '/');
+                        if (string.IsNullOrWhiteSpace(entryName) || !addedEntries.Add(entryName))
+                            continue;
+
+                        zip.CreateEntryFromFile(src, entryName, CompressionLevel.NoCompression);
+                        addedFiles++;
                     }
-
-                    string normalizedWin = f.Filename
-                        .Replace('/', Path.DirectorySeparatorChar)
-                        .TrimStart(Path.DirectorySeparatorChar);
-                    string resolved = Path.GetFullPath(Path.Combine(virtualRoot, normalizedWin))
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (!resolved.StartsWith(virtualRoot, StringComparison.OrdinalIgnoreCase))
-                        continue; // path traversal guard
-
-                    string entryName = resolved[virtualRoot.Length..].Replace(Path.DirectorySeparatorChar, '/');
-                    if (string.IsNullOrWhiteSpace(entryName) || !addedEntries.Add(entryName))
-                        continue;
-
-                    zip.CreateEntryFromFile(src, entryName, CompressionLevel.NoCompression);
-                    addedFiles++;
                 }
+                fs.Flush(flushToDisk: true);
             }
 
             if (addedFiles == 0)
@@ -869,6 +1067,8 @@ public sealed class SyncEngine
             return;
         }
 
+        using var syncLock = AcquireSyncMutex();
+
         // Build atomic import groups so each newly packed .osz stays in the exact same CLI batch as its dependent .osr replays
         var groups = BuildImportGroups(importFiles, plan);
         int maxBatchFiles = Math.Max(2, _cfg.MaxLazerCliBatchFiles);
@@ -917,7 +1117,7 @@ public sealed class SyncEngine
             {
                 int waitSec = Math.Max(0, i == 0 ? _cfg.LazerIpcWaitSeconds : 2);
                 if (waitSec > 0)
-                    Thread.Sleep(waitSec * 1000);
+                    Thread.Sleep(TimeSpan.FromSeconds(waitSec));
             }
         }
     }
@@ -1112,17 +1312,27 @@ public sealed class SyncEngine
         }
         Directory.CreateDirectory(slotDir);
 
-        foreach (var (src, name) in filesToBackup)
+        try
         {
-            File.Copy(src, Path.Combine(slotDir, name), overwrite: true);
+            foreach (var (src, name) in filesToBackup)
+            {
+                File.Copy(src, Path.Combine(slotDir, name), overwrite: true);
+            }
+        }
+        catch
+        {
+            if (Directory.Exists(slotDir))
+                try { Directory.Delete(slotDir, recursive: true); } catch { }
+            throw;
         }
 
         Log($"[備份] 已建立資料庫備份：{slotDir}");
 
-        // Prune old backups
+        // Prune only OsuDualSync timestamped backup slots
         int keepCount = Math.Max(1, _cfg.MaxBackupsToKeep);
         var dirs = new DirectoryInfo(_cfg.BackupDir)
             .GetDirectories()
+            .Where(d => BackupSlotDirPattern.IsMatch(d.Name))
             .OrderByDescending(d => d.Name, StringComparer.Ordinal)
             .Skip(keepCount)
             .ToList();

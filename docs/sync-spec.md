@@ -142,18 +142,20 @@
 | `--sync` | 執行同步與 Lazer `.osz` 打包，但不啟動任一遊戲 | 是 |
 | `--launch stable` | 執行同步（略過 `.osz` 打包）並啟動 `osu!stable`（單一執行檔以精簡進度視窗執行） | 是 |
 | `--launch lazer` | 執行同步、打包 `.osz` 並透過 CLI 分批啟動／匯入 `osu!lazer`（單一執行檔以精簡進度視窗執行） | 是 |
-| `--test-realm-write-copy` | 複製 `client.realm` 至系統暫存檔測試動態收藏夾寫入，驗證前後 `SchemaVersion`、`BeatmapSet` 與 `Score` 數量完全一致後清理暫存檔 | 否 |
-| `--reset-sent-replays` | 清空 `SyncState` 重播送出紀錄並存檔（可單獨執行，或搭配 `--launch` / `--sync` / `--dry-run` 組合使用） | 僅更新 `StateFile` |
+| `--test-realm-write-copy` | 複製 `client.realm` 至系統暫存檔測試動態收藏夾寫入（若雙邊收藏夾已一致則自動執行合成探針寫入），驗證前後 `SchemaVersion`（不得為 `null`）、`BeatmapSet`、`Score` 數量與寫入回讀一致後清理暫存檔 | 否 |
+| `--reset-sent-replays` | 清空 `SyncState` 重播送出紀錄並存檔（可單獨執行，或搭配 `--launch` / `--sync` / `--dry-run` / `--test-realm-write-copy` 組合使用） | 僅更新 `StateFile` |
 | `--config <path>` | 指定自訂 `config.json` 路徑（預設為執行檔所在目錄的 `config.json`） | — |
 | `--help` / `-h` / `/?` | 顯示用法說明 | 否 |
 
-**退出碼**（CLI 與單一整合執行檔一致）：`0` 正常完成、`1` 執行期錯誤、`2` 缺少或不支援的 `--launch` / `--config` 參數。
+**參數驗證與退出碼**（CLI 與單一整合執行檔一致）：
+- `CliOptions.Parse` 採嚴格驗證：未知參數（例如拼字錯誤 `--dryrun`）、缺少／無效的 `--launch` 或 `--config` 值、重複且衝突的 `--launch` 目標，以及互斥主動作組合（`--dry-run`、`--sync`、`--launch`、`--test-realm-write-copy` 任兩項以上並用）皆會拒絕並直接以退出碼 `2` 結束。
+- 退出碼：`0` 正常完成、`1` 執行期錯誤（包含單一執行檔 `QuickLaunchWindow` 於同步失敗時設定 `Environment.ExitCode = 1`）、`2` 命令列參數驗證失敗。
 
 ### 6.2 設定檔（`config.json`）
 
-首次啟動若檔案不存在會自動建立。`RefreshDetectedPaths()` 會執行跨機器自動偵測：
+首次啟動若檔案不存在會自動建立；若既有 `config.json` 損毀，會保留 `config.json.corrupt` 副本、發出警告並回退至預設偵測設定。`RefreshDetectedPaths()` 會執行跨機器自動偵測：
 - `StableDir`：若尚未設定或無效，依序讀取 Windows 登錄檔（`HKCU\Software\Classes\osu\shell\open\command`、`HKCR\osu\shell\open\command`）並回退檢查 `%LOCALAPPDATA%\osu!` 等常見位置。
-- `LazerDataDir`：自動讀取 `%APPDATA%\osu\storage.ini` 的 `FullPath`（若該目錄存在即自動覆寫）；未設定時回退至 `%APPDATA%\osu`。
+- `LazerDataDir`：僅在尚未設定或該目錄缺少 `client.realm` 時，才自動讀取 `%APPDATA%\osu\storage.ini` 的 `FullPath`（保留使用者明確指定的有效目錄）；未設定時回退至 `%APPDATA%\osu`。
 - `LazerExe`：自動檢查 `%LOCALAPPDATA%\osulazer\current\osu!.exe` 與 `%LOCALAPPDATA%\osulazer\osu!.exe`。
 - `BackupDir` / `StagingDir` / `StateFile`：若自訂 `LazerDataDir` 不在 `%APPDATA%\osu`，預設放於其上層目錄（與 Lazer 同磁碟區）；否則放於 `%LOCALAPPDATA%\OsuDualSync\`。
 
@@ -161,7 +163,7 @@
 | :--- | :--- | :--- | :--- |
 | `StableDir` | `string` | 自動偵測（回退 `%LOCALAPPDATA%\osu!`） | Stable 根目錄 |
 | `StableExe` | `string` | `<StableDir>\osu!.exe` | Stable 執行檔路徑 |
-| `LazerDataDir` | `string` | 自動偵測（`storage.ini` 或 `%APPDATA%\osu`） | Lazer 資料目錄（受 `storage.ini` 自動覆寫） |
+| `LazerDataDir` | `string` | 自動偵測（`storage.ini` 或 `%APPDATA%\osu`） | Lazer 資料目錄（僅於未設定或缺少 `client.realm` 時依 `storage.ini` 自動補齊） |
 | `LazerExe` | `string` | `%LOCALAPPDATA%\osulazer\current\osu!.exe` | Lazer 執行檔路徑 |
 | `BackupDir` | `string` | `<WorkBase>\OsuDualSync_Backups` | 資料庫寫前備份目錄 |
 | `StagingDir` | `string` | `<WorkBase>\OsuDualSync_Staging` | `.osz` 打包暫存目錄 |
@@ -175,14 +177,14 @@
 | `SyncCollectionsStableToLazer` | `bool` | `true` | 啟用 Stable → Lazer 收藏夾合併 |
 | `MaxBackupsToKeep` | `int` | `5`（下限 `1`） | 保留最新備份份數 |
 | `MaxLazerCliBatchFiles` | `int` | `40`（下限 `2`） | Lazer CLI 單批最大檔案數 |
-| `LazerIpcWaitSeconds` | `int` | `8`（下限 `0`） | 啟動 Lazer 首尾批次間 IPC 等待秒數 |
+| `LazerIpcWaitSeconds` | `int` | `8`（下限 `0`） | 啟動 Lazer 首批送出後之 IPC 等待秒數（後續各批固定間隔 2 秒） |
 | `MaxReplaySendAttempts` | `int` | `2`（下限 `1`） | 未在 Lazer 查到的重播最多自動送出次數（超過後改列為未入庫提示，不再無限重送） |
 
 ### 6.3 狀態檔（`OsuDualSync_state.json`）
 
 | 欄位 | 型別 | 用途 |
 | :--- | :--- | :--- |
-| `LazerSetToStableFolder` | `Dictionary<string, string>` | 記錄已硬連結至 Stable 的 Lazer `BeatmapSet.ID` 與目標資料夾名稱 |
+| `LazerSetToStableFolder` | `Dictionary<string, string>` | 記錄已同步至 Stable `Songs/` 的 Lazer `BeatmapSet.ID` 與目標資料夾名稱（Hardlink 模式）或 `.osz` 檔名（Osz 模式） |
 | `SentReplaySha256` | `HashSet<string>` | 記錄曾送交 Lazer 匯入的重播檔 SHA-256（向後相容欄位；已確認入庫的成績會自動清理） |
 | `ReplaySendAttempts` | `Dictionary<string, int>` | 記錄未確認入庫重播的已送出次數，用於自動重試與上限保護 |
 | `LastSyncUtc` | `DateTimeOffset?` | 最近一次儲存狀態的 UTC 時間 |

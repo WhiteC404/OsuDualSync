@@ -375,14 +375,19 @@ public sealed class SyncTests : IDisposable
         Assert.NotNull(configFollowedByFlag.ValidationError);
 
         var syncAndLaunch = CliOptions.Parse(new[] { "--sync", "--launch", "lazer" });
-        Assert.Null(syncAndLaunch.ValidationError);
-        Assert.True(syncAndLaunch.SyncOnly);
-        Assert.Equal("lazer", syncAndLaunch.LaunchTarget);
-        Assert.False(syncAndLaunch.HasCliAction);
+        Assert.NotNull(syncAndLaunch.ValidationError);
 
         var dryRunAndLaunch = CliOptions.Parse(new[] { "--dry-run", "--launch", "lazer" });
-        Assert.Null(dryRunAndLaunch.ValidationError);
-        Assert.True(dryRunAndLaunch.HasCliAction);
+        Assert.NotNull(dryRunAndLaunch.ValidationError);
+
+        var syncAndDryRun = CliOptions.Parse(new[] { "--sync", "--dry-run" });
+        Assert.NotNull(syncAndDryRun.ValidationError);
+
+        var conflictingLaunches = CliOptions.Parse(new[] { "--launch", "stable", "--launch", "lazer" });
+        Assert.NotNull(conflictingLaunches.ValidationError);
+
+        var unknownFlag = CliOptions.Parse(new[] { "--sync", "--dryrun" });
+        Assert.NotNull(unknownFlag.ValidationError);
     }
 
     [Fact]
@@ -592,7 +597,7 @@ public sealed class SyncTests : IDisposable
         var first = StableDb.ScanReplays(dataR);
         var r1 = Assert.Single(first);
         Assert.Equal(100000, r1.TotalScore);
-        Assert.Equal((short)150, r1.MaxCombo);
+        Assert.Equal(150, r1.MaxCombo);
         Assert.Equal("aabbccdd11223344aabbccdd11223344", r1.BeatmapMd5);
         Assert.Equal(ts, r1.TimestampUtc);
 
@@ -802,8 +807,10 @@ public sealed class SyncTests : IDisposable
             new Dictionary<string, HashSet<string>>(StringComparer.Ordinal));
         string oldBackup1 = Path.Combine(backupDir, "20250101_000000_000");
         string oldBackup2 = Path.Combine(backupDir, "20250102_000000_000");
+        string unrelatedDir = Path.Combine(backupDir, "manual_keep");
         Directory.CreateDirectory(oldBackup1);
         Directory.CreateDirectory(oldBackup2);
+        Directory.CreateDirectory(unrelatedDir);
 
         WriteSyntheticOsuDb(Path.Combine(stableDir, "osu!.db"), 20250107, "Player", Array.Empty<(string, string, string, string, string, string, int, int, byte)>());
 
@@ -848,8 +855,11 @@ public sealed class SyncTests : IDisposable
         var exportedOsz = Assert.Single(oszFiles);
         Assert.Equal(state.LazerSetToStableFolder[goodSetId.ToString()], Path.GetFileName(exportedOsz));
 
-        // Backup rotation: exactly 1 newest backup slot kept containing collection.db; old slots pruned
-        var remainingBackups = Directory.GetDirectories(backupDir);
+        // Backup rotation: exactly 1 newest timestamped backup slot kept; old timestamped slots pruned, unrelated dir preserved
+        Assert.True(Directory.Exists(unrelatedDir));
+        var remainingBackups = Directory.GetDirectories(backupDir)
+            .Where(d => !string.Equals(d, unrelatedDir, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
         var keptBackup = Assert.Single(remainingBackups);
         Assert.NotEqual(oldBackup1, keptBackup);
         Assert.NotEqual(oldBackup2, keptBackup);
@@ -904,6 +914,248 @@ public sealed class SyncTests : IDisposable
         Assert.Equal(1, persisted.GetReplaySendAttempts("sha_batch1"));
         Assert.Equal(0, persisted.GetReplaySendAttempts("sha_deferred"));
         Assert.Equal(0, persisted.GetReplaySendAttempts("sha_batch2"));
+    }
+
+    [Fact]
+    public void SyncConfig_PreservesValidExplicitLazerDirAndRecoversFromCorruptConfig()
+    {
+        string customLazerDir = Path.Combine(_tempDir, "custom_lazer");
+        Directory.CreateDirectory(customLazerDir);
+        File.WriteAllBytes(Path.Combine(customLazerDir, "client.realm"), Array.Empty<byte>());
+
+        var cfg = new SyncConfig { LazerDataDir = customLazerDir };
+        cfg.RefreshDetectedPaths();
+        Assert.Equal(customLazerDir, cfg.LazerDataDir);
+
+        string corruptCfgPath = Path.Combine(_tempDir, "corrupt_config.json");
+        File.WriteAllText(corruptCfgPath, "{ invalid config json");
+        var warnings = new List<string>();
+
+        var recovered = SyncConfig.LoadOrCreate(corruptCfgPath, warnings.Add);
+
+        Assert.NotEmpty(warnings);
+        Assert.True(File.Exists(corruptCfgPath + ".corrupt"));
+        Assert.Equal("{ invalid config json", File.ReadAllText(corruptCfgPath + ".corrupt"));
+        Assert.Equal(LazerToStableBeatmapMode.Hardlink, recovered.LazerToStableMode);
+        Assert.True(recovered.MaxBackupsToKeep >= 1);
+    }
+
+    [Fact]
+    public void BlankCollectionNames_AreSkippedForLazerMergeAndRealmWrite()
+    {
+        var stable = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            [""] = new(StringComparer.OrdinalIgnoreCase) { "aaaa" },
+            ["   "] = new(StringComparer.OrdinalIgnoreCase) { "bbbb" },
+            ["ValidCol"] = new(StringComparer.OrdinalIgnoreCase) { "cccc" },
+        };
+        var lazer = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        var merged = SyncEngine.MergeCollections(stable, lazer, syncLazerToStable: true, syncStableToLazer: true);
+        Assert.Equal(1, merged.AddedToLazer);
+        Assert.Equal(1, merged.HashesAddedToLazer);
+
+        string realmPath = Path.Combine(_tempDir, "blank_col.realm");
+        CreateSyntheticLazerRealm(realmPath, schemaVersion: 52, Guid.NewGuid(), Guid.NewGuid());
+
+        var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(realmPath, merged.Merged);
+        Assert.Equal(1, addedCols);
+        Assert.Equal(1, addedHashes);
+
+        // Running again must not create duplicate blank rows
+        var (addedCols2, addedHashes2) = LazerDb.MergeCollectionsToRealm(realmPath, merged.Merged);
+        Assert.Equal(0, addedCols2);
+        Assert.Equal(0, addedHashes2);
+    }
+
+    [Fact]
+    public void RunRealmWriteCopyVerification_ExecutesSyntheticProbeWhenAlreadySynced()
+    {
+        string lazerDir = Path.Combine(_tempDir, "probe_lazer");
+        string stableDir = Path.Combine(_tempDir, "probe_stable");
+        Directory.CreateDirectory(lazerDir);
+        Directory.CreateDirectory(stableDir);
+
+        string realmPath = Path.Combine(lazerDir, "client.realm");
+        CreateSyntheticLazerRealm(realmPath, schemaVersion: 52, Guid.NewGuid(), Guid.NewGuid());
+
+        // Stable collections match Lazer identically -> triggers synthetic probe write
+        StableDb.WriteCollectionDb(
+            Path.Combine(stableDir, "collection.db"),
+            20250107,
+            new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+            {
+                ["Fav"] = new(StringComparer.OrdinalIgnoreCase) { "11111111111111111111111111111111" },
+            });
+
+        var logs = new List<string>();
+        SyncEngine.RunRealmWriteCopyVerification(
+            new SyncConfig { StableDir = stableDir, LazerDataDir = lazerDir },
+            logs.Add);
+
+        Assert.Contains(logs, l => l.Contains("合成探針寫入"));
+        Assert.Contains(logs, l => l.Contains("[驗證通過]"));
+        Assert.Equal(52UL, LazerDb.ProbeOnDiskSchemaVersion(realmPath));
+        // Original client.realm must remain completely untouched
+        Assert.Single(LazerDb.ReadSnapshot(realmPath).Collections);
+    }
+
+    [Fact]
+    public void LazerDb_GetHashedFilePath_ValidatesHexAndRejectsTraversal()
+    {
+        string lazerDir = Path.Combine(_tempDir, "lazer_hash");
+        string valid = LazerDb.GetHashedFilePath(lazerDir, "AB12cd34ef");
+        Assert.Equal(Path.Combine(lazerDir, "files", "a", "ab", "ab12cd34ef"), valid);
+
+        Assert.Throws<ArgumentException>(() => LazerDb.GetHashedFilePath(lazerDir, ""));
+        Assert.Throws<ArgumentException>(() => LazerDb.GetHashedFilePath(lazerDir, "a"));
+        Assert.Throws<ArgumentException>(() => LazerDb.GetHashedFilePath(lazerDir, "../evil"));
+        Assert.Throws<ArgumentException>(() => LazerDb.GetHashedFilePath(lazerDir, "zz123456"));
+        Assert.Throws<ArgumentException>(() => LazerDb.GetHashedFilePath(lazerDir, @"aa\..\..\secret"));
+    }
+
+    [Fact]
+    public void ReadScoresDb_ParsesLegacyOnlineScoreIdAcrossVersions()
+    {
+        string scoresPath = Path.Combine(_tempDir, "legacy_scores.db");
+        using (var fs = File.Create(scoresPath))
+        using (var bw = new BinaryWriter(fs, Encoding.UTF8))
+        {
+            bw.Write(20261118);
+            bw.Write(1);
+            StableDb.WriteOsuString(bw, "11223344556677889900aabbccddeeff");
+            bw.Write(3);
+
+            // Pre-20121008: no onlineScoreId field
+            WriteSyntheticScoreEntry(bw, 0, 20121007, "11223344556677889900aabbccddeeff", "Old1", "rep_old1", 10000, 100, 0, 635000000000000000L, 0L);
+            // 20121008..20140720: Int32 onlineScoreId
+            WriteSyntheticScoreEntry(bw, 0, 20140101, "11223344556677889900aabbccddeeff", "Old2", "rep_old2", 20000, 200, 0, 635100000000000000L, 12345678L);
+            // >= 20140721: Int64 onlineScoreId
+            WriteSyntheticScoreEntry(bw, 0, 20261118, "11223344556677889900aabbccddeeff", "New1", "rep_new1", 30000, 300, 0, 639000000000000000L, 5_000_000_000L);
+        }
+
+        var (_, scores) = StableDb.ReadScoresDb(scoresPath);
+        Assert.Equal(3, scores.Count);
+        Assert.Equal(0L, scores[0].OnlineScoreId);
+        Assert.Equal(12345678L, scores[1].OnlineScoreId);
+        Assert.Equal(5_000_000_000L, scores[2].OnlineScoreId);
+    }
+
+    [Fact]
+    public void MaxComboAbove32767_ParsesAsUnsignedUshortInScoresDbAndOsr()
+    {
+        const int highCombo = 40000;
+        string scoresPath = Path.Combine(_tempDir, "high_combo_scores.db");
+        using (var fs = File.Create(scoresPath))
+        using (var bw = new BinaryWriter(fs, Encoding.UTF8))
+        {
+            bw.Write(20261118);
+            bw.Write(1);
+            StableDb.WriteOsuString(bw, "aabbccdd11223344aabbccdd11223344");
+            bw.Write(1);
+            WriteSyntheticScoreEntry(bw, 0, 20261118, "aabbccdd11223344aabbccdd11223344", "Marathon", "rep_hi", 9999999, highCombo, 0, 639000000000000000L, 42L);
+        }
+
+        var (_, scores) = StableDb.ReadScoresDb(scoresPath);
+        Assert.Equal(highCombo, Assert.Single(scores).MaxCombo);
+
+        string osrPath = Path.Combine(_tempDir, "high_combo.osr");
+        WriteSyntheticOsr(osrPath, "aabbccdd11223344aabbccdd11223344", "Marathon", "rep_hi", 9999999, highCombo, 639000000000000000L);
+        var header = StableDb.ReadOsrHeader(osrPath);
+        Assert.NotNull(header);
+        Assert.Equal(highCombo, header!.MaxCombo);
+    }
+
+    [Fact]
+    public void TrySanitizeRelativePath_RejectsTraversalAndRootedPathsAndSanitizesSegments()
+    {
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath("../escape.osu", out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath("sub/../../escape.osu", out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath(@"C:\Windows\evil.osu", out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath("C:evil.osu", out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath("   ", out _));
+
+        Assert.True(HardlinkHelper.TrySanitizeRelativePath("sub/a:b?.osu", out var s1));
+        Assert.Equal(Path.Combine("sub", "a_b_.osu"), s1);
+
+        Assert.True(HardlinkHelper.TrySanitizeRelativePath("CON/NUL.txt", out var s2));
+        Assert.Equal(Path.Combine("_CON", "_NUL.txt"), s2);
+
+        Assert.True(HardlinkHelper.TrySanitizeRelativePath("./dir./file.osu .", out var s3));
+        Assert.Equal(Path.Combine("dir", "file.osu"), s3);
+    }
+
+    [Fact]
+    public void LazerDb_MergeCollectionsToRealm_EnforcesSafetyPreflightDuplicateNamesAndOrdering()
+    {
+        // M5: missing realm file must throw FileNotFoundException instead of creating an empty realm
+        string missingRealm = Path.Combine(_tempDir, "does_not_exist.realm");
+        Assert.Throws<FileNotFoundException>(() =>
+            LazerDb.MergeCollectionsToRealm(missingRealm, new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)));
+        Assert.False(File.Exists(missingRealm));
+
+        // M5: wrong property type on BeatmapCollection must be rejected by preflight
+        string badSchemaRealm = Path.Combine(_tempDir, "bad_schema.realm");
+        var badCollection = new ObjectSchema.Builder("BeatmapCollection", ObjectSchema.ObjectType.RealmObject)
+        {
+            Property.Primitive("ID", RealmValueType.Guid, isPrimaryKey: true, isNullable: false),
+            Property.Primitive("Name", RealmValueType.String, isNullable: true),
+            Property.Primitive("BeatmapMD5Hashes", RealmValueType.String, isNullable: true), // Not a list!
+            Property.Primitive("LastModified", RealmValueType.Date, isNullable: false),
+        }.Build();
+        using (var r = OpenTestRealmWithoutSyncContext(new RealmConfiguration(badSchemaRealm)
+        {
+            Schema = new RealmSchema.Builder { badCollection }.Build(),
+            SchemaVersion = 52,
+            IsDynamic = true,
+        })) { }
+
+        Assert.Throws<InvalidOperationException>(() =>
+            LazerDb.MergeCollectionsToRealm(badSchemaRealm, new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)));
+
+        // M6 + M7: duplicate BeatmapCollection rows with same Name aggregate hashes without cross-copying,
+        // and new hashes are deduplicated and sorted after lowercasing
+        string dupRealm = Path.Combine(_tempDir, "dup_cols.realm");
+        using (var r = OpenTestRealmWithoutSyncContext(new RealmConfiguration(dupRealm)
+        {
+            Schema = BuildSyntheticLazerSchema(),
+            SchemaVersion = 52,
+            IsDynamic = true,
+        }))
+        {
+            r.Write(() =>
+            {
+                dynamic c1 = r.DynamicApi.CreateObject("BeatmapCollection", Guid.NewGuid());
+                c1.Name = "Dup";
+                c1.LastModified = DateTimeOffset.UtcNow;
+                c1.BeatmapMD5Hashes.Add("aaaa");
+
+                dynamic c2 = r.DynamicApi.CreateObject("BeatmapCollection", Guid.NewGuid());
+                c2.Name = "Dup";
+                c2.LastModified = DateTimeOffset.UtcNow;
+                c2.BeatmapMD5Hashes.Add("bbbb");
+            });
+        }
+
+        var merged = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["Dup"] = new(StringComparer.OrdinalIgnoreCase) { "AAAA", "BBBB", "cccc" },
+            ["Ordered"] = new(StringComparer.Ordinal) { "ZZZ1", "aaa2", "bbb1", "AAA2" },
+        };
+
+        var (addedCols, addedHashes) = LazerDb.MergeCollectionsToRealm(dupRealm, merged);
+        Assert.Equal(1, addedCols);
+        // Dup only adds "cccc" (not cross-copying "bbbb" into row 1); Ordered adds 3 unique hashes
+        Assert.Equal(4, addedHashes);
+
+        // Verify exact post-lowercase deterministic ordering in Realm
+        using (var r = OpenTestRealmWithoutSyncContext(new RealmConfiguration(dupRealm) { IsReadOnly = true, IsDynamic = true }))
+        {
+            var orderedObj = r.DynamicApi.All("BeatmapCollection").ToArray()
+                .Single(o => ((dynamic)o).Name == "Ordered");
+            IList<string> stored = ((dynamic)orderedObj).BeatmapMD5Hashes;
+            Assert.Equal(new[] { "aaa2", "bbb1", "zzz1" }, stored.ToArray());
+        }
     }
 
     private static void WriteSyntheticOsuDb(
@@ -1025,7 +1277,7 @@ public sealed class SyncTests : IDisposable
         string player,
         string replayMd5,
         int totalScore,
-        short maxCombo,
+        int maxCombo,
         int mods,
         long ticks,
         long onlineScoreId,
@@ -1043,13 +1295,16 @@ public sealed class SyncTests : IDisposable
         bw.Write((short)2);
         bw.Write((short)0);
         bw.Write(totalScore);
-        bw.Write(maxCombo);
+        bw.Write((ushort)maxCombo);
         bw.Write(true);
         bw.Write(mods);
         StableDb.WriteOsuString(bw, "");
         bw.Write(ticks);
         bw.Write(-1);
-        bw.Write(onlineScoreId);
+        if (scoreVersion >= 20140721)
+            bw.Write(onlineScoreId);
+        else if (scoreVersion >= 20121008)
+            bw.Write((int)onlineScoreId);
         if ((mods & (1 << 23)) != 0)
             bw.Write(targetPracticeExtra ?? 0.0);
     }
@@ -1060,7 +1315,7 @@ public sealed class SyncTests : IDisposable
         string playerName,
         string replayMd5,
         int totalScore,
-        short maxCombo,
+        int maxCombo,
         long ticks)
     {
         using var fs = File.Create(path);
@@ -1077,7 +1332,7 @@ public sealed class SyncTests : IDisposable
         bw.Write((short)2);
         bw.Write((short)0);
         bw.Write(totalScore);
-        bw.Write(maxCombo);
+        bw.Write((ushort)maxCombo);
         bw.Write(true);
         bw.Write(0); // mods
         StableDb.WriteOsuString(bw, ""); // life bar

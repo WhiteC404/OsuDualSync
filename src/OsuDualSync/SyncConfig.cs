@@ -41,14 +41,27 @@ public sealed class SyncConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never,
     };
 
-    public static SyncConfig LoadOrCreate(string configPath)
+    public static SyncConfig LoadOrCreate(string configPath, Action<string>? onWarning = null)
     {
         if (File.Exists(configPath))
         {
-            var json = File.ReadAllText(configPath);
-            var cfg = JsonSerializer.Deserialize<SyncConfig>(json, JsonOpts) ?? new SyncConfig();
-            cfg.RefreshDetectedPaths();
-            return cfg;
+            try
+            {
+                var json = File.ReadAllText(configPath);
+                var cfg = JsonSerializer.Deserialize<SyncConfig>(json, JsonOpts) ?? new SyncConfig();
+                cfg.RefreshDetectedPaths();
+                return cfg;
+            }
+            catch (Exception ex)
+            {
+                string corruptPath = configPath + ".corrupt";
+                try { File.Copy(configPath, corruptPath, overwrite: true); } catch { }
+                (onWarning ?? Console.Error.WriteLine)(
+                    $"[警告] 設定檔 {configPath} 損毀（{ex.Message}），已保留損毀副本於 {corruptPath} 並使用預設設定。");
+                var fallback = new SyncConfig();
+                fallback.RefreshDetectedPaths();
+                return fallback;
+            }
         }
 
         var fresh = new SyncConfig();
@@ -59,12 +72,35 @@ public sealed class SyncConfig
 
     public void Save(string configPath)
     {
-        var dir = Path.GetDirectoryName(configPath);
+        NormalizeValues();
+        WriteTextAtomically(configPath, JsonSerializer.Serialize(this, JsonOpts));
+    }
+
+    internal static void WriteTextAtomically(string path, string content)
+    {
+        var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        var tmp = configPath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOpts));
-        File.Move(tmp, configPath, overwrite: true);
+
+        string tmp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var sw = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                sw.Write(content);
+                sw.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            if (File.Exists(tmp))
+                try { File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     public void RefreshDetectedPaths()
@@ -87,34 +123,47 @@ public sealed class SyncConfig
             StableExe = Path.Combine(StableDir, "osu!.exe");
         }
 
-        // 2. Auto-read %APPDATA%\osu\storage.ini if present so moving lazer won't break config
+        // 2. Auto-read %APPDATA%\osu\storage.ini only if LazerDataDir is missing or has no client.realm
         string defaultLazerDataDir = Path.Combine(appData, "osu");
-        string storageIni = Path.Combine(defaultLazerDataDir, "storage.ini");
-        bool detectedFromStorageIni = false;
-        if (File.Exists(storageIni))
+        bool hasValidConfiguredLazerDir =
+            !string.IsNullOrWhiteSpace(LazerDataDir)
+            && File.Exists(Path.Combine(LazerDataDir, "client.realm"));
+
+        if (!hasValidConfiguredLazerDir)
         {
-            foreach (var rawLine in File.ReadAllLines(storageIni))
+            string storageIni = Path.Combine(defaultLazerDataDir, "storage.ini");
+            bool detectedFromStorageIni = false;
+            if (File.Exists(storageIni))
             {
-                var line = rawLine.Trim();
-                if (line.StartsWith("FullPath", StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    var idx = line.IndexOf('=');
-                    if (idx > 0)
+                    foreach (var rawLine in File.ReadAllLines(storageIni))
                     {
-                        var detected = line[(idx + 1)..].Trim();
-                        if (Directory.Exists(detected))
+                        var line = rawLine.Trim();
+                        var idx = line.IndexOf('=');
+                        if (idx <= 0) continue;
+
+                        var key = line[..idx].Trim();
+                        if (!key.Equals("FullPath", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        var detected = line[(idx + 1)..].Trim().Trim('"');
+                        if (!string.IsNullOrWhiteSpace(detected) && Directory.Exists(detected))
                         {
                             LazerDataDir = detected;
                             detectedFromStorageIni = true;
                         }
                     }
                 }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Ignore unreadable storage.ini and fall back cleanly
+                }
             }
-        }
 
-        if (!detectedFromStorageIni && (string.IsNullOrWhiteSpace(LazerDataDir) || !Directory.Exists(LazerDataDir)))
-        {
-            LazerDataDir = defaultLazerDataDir;
+            if (!detectedFromStorageIni && (string.IsNullOrWhiteSpace(LazerDataDir) || !Directory.Exists(LazerDataDir)))
+            {
+                LazerDataDir = defaultLazerDataDir;
+            }
         }
 
         // 3. Detect osu!lazer executable
@@ -145,6 +194,8 @@ public sealed class SyncConfig
 
     public void NormalizeValues()
     {
+        if (!Enum.IsDefined(LazerToStableMode))
+            LazerToStableMode = LazerToStableBeatmapMode.Hardlink;
         MaxBackupsToKeep = Math.Max(1, MaxBackupsToKeep);
         MaxLazerCliBatchFiles = Math.Max(2, MaxLazerCliBatchFiles);
         LazerIpcWaitSeconds = Math.Max(0, LazerIpcWaitSeconds);
@@ -353,11 +404,7 @@ public sealed class SyncState
 
     public void Save(string path)
     {
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         LastSyncUtc = DateTimeOffset.UtcNow;
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOpts));
-        File.Move(tmp, path, overwrite: true);
+        SyncConfig.WriteTextAtomically(path, JsonSerializer.Serialize(this, JsonOpts));
     }
 }

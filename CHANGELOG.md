@@ -9,6 +9,9 @@
 - 擴充 `OsuDualSync.Tests` 單元測試，補齊 `StableDb.ReadOsuDb` 三版本格式分支、`ReadScoresDb` Target Practice 分支、`ReadOsrHeader`/快取、`LazerDb` 動態 Realm 讀寫與 `SyncEngine` 端對端流程驗證。
 
 ### Fixed
+- 強化跨程序安全與故障恢復：於 `SyncEngine.Execute` / `LaunchLazer` 加入跨程序具名 `Mutex` 鎖與寫入 `collection.db` / `client.realm` 前二次程序檢查；中途中斷時於 `finally` 落盤已同步狀態避免重複輸出；改採具唯一檔名且 `Flush(flushToDisk: true)` 的原子寫入；備份輪替僅清理標準時間戳目錄且失敗時清除殘留槽位；`SyncConfig.LoadOrCreate` 支援損毀 JSON 備份為 `.corrupt` 並安全回退，且 `storage.ini` 不再覆寫明確指定的有效 `LazerDataDir`。
+- 強化 CLI 嚴格驗證與 GUI 穩定性：`CliOptions.Parse` 拒絕未知參數與互斥主動作組合；`App.xaml.cs` 以 Win32 `GetStdHandle` 修復單一執行檔終端機附加與無 Console 時 `MessageBox` 回退，並加入 `DispatcherUnhandledException` 與設定存檔防呆；`MainWindow` / `QuickLaunchWindow` 改為非阻塞 `Dispatcher.BeginInvoke` 批次紀錄、保留同步紀錄、錯誤時設定 `Environment.ExitCode = 1` 並自適應錯誤詳情高度；`Install-Shortcuts.ps1` 與 `.bat` 腳本補齊 COM 釋放、`-LiteralPath`、錯誤檢查與 `%*` 參數轉發。
+- 強化資料庫與路徑解析防護：`RunRealmWriteCopyVerification` 拒絕 `null` 探針並於雙邊已一致時改寫入合成探針以實際驗證寫入；`LazerDb` 補齊 `GetHashedFilePath` 十六進位白名單、表與欄位型別預檢、同名重複收藏夾跨列彙整、略過空白收藏夾名與鎖定友善錯誤；`StableDb` 依版本解析 `scores.db` 歷史 `onlineScoreId`、將 `MaxCombo` 改以無號 `UInt16` 讀取避免 `>= 32768` 溢位，並於小寫化後執行決定性排序；`HardlinkHelper` 新增 `TrySanitizeRelativePath` 與 UTF-16 代理對安全截斷。
 - 修正單一整合執行檔（`App.xaml.cs`）在傳入無效／漏參數的 `--launch` 時靜默開啟 GUI、傳入 `--reset-sent-replays --launch lazer` 時忽略啟動目標，以及標準輸出重導向未沖洗的問題。
 - 修正 GUI 同步期間的並發與資料保護風險：`MainWindow.SetBusy` 補齊所有按鈕鎖定、傳遞設定快照複本給背景 `SyncEngine`、於 `MainWindow` / `QuickLaunchWindow` 攔截同步中關閉視窗、Lazer CLI 改為逐批即時落盤重播送出狀態，並將「收藏夾雙向」拆分為獨立的 `收藏夾 L→S` 與 `收藏夾 S→L` 核取方塊。
 - 修正 Lazer → Stable 全缺檔時仍產出空目錄／空 `.osz` 並寫入 `SyncState`、空備份目錄計入輪替擠掉舊備份，以及 `SyncConfig` 數值設定未做下限 Clamping 導致的異常或卡死問題。
@@ -23,6 +26,7 @@
 - 改善 `SentReplaySha256` 過早永久將未入庫重播誤判為「已存在於 Lazer」的問題：新增 `ReplaySendAttempts` 與 `MaxReplaySendAttempts`（預設 2 次）自動重試機制、自動清理已確認入庫的紀錄，並於 CLI 摘要與 GUI 新增未入庫提示與「重試未入庫成績」按鈕（精簡啟動視窗亦於有待處理重播時顯示提示）。
 
 ### Changed
+- 精簡 `scripts/Build-Publish.ps1` 發佈流程，僅產出單一整合執行檔 `release\OsuDualSync.exe`（加 `-SelfContained` 產出 `release\OsuDualSync-win-x64-standalone.exe`），不再產出 `publish/` 資料夾與 `.zip` 壓縮檔，並補齊 `.gitignore` 原子暫存與 `.corrupt` 規則。
 - 將測試專案套件升級至 `Microsoft.NET.Test.Sdk 18.12.0`、`xunit 2.9.3`、`xunit.runner.visualstudio 3.1.5`，並更新 `Build-Publish.ps1` 先編譯整個解決方案再以 `--no-build` 執行測試。
 - 將解決方案目標框架自 `.NET 6`（`net6.0` / `net6.0-windows`）升級至長期支援版本 `.NET 10`（`net10.0` / `net10.0-windows`），並同步更新發佈與建置文件。
 

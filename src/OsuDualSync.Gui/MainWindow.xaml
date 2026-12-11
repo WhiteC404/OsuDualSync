@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="OsuDualSync"
         Width="748"
-        Height="512"
+        Height="524"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -206,27 +206,22 @@
                         </WrapPanel>
 
                         <!-- Action Utilities Row -->
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-
-                            <Button x:Name="CreateShortcutsBtn" Content="建立桌面捷徑（原版圖示）"
-                                    Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="CreateShortcutsBtn_Click"/>
-                            <Button x:Name="SyncOnlyBtn" Grid.Column="1" Content="僅執行同步"
-                                    Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="SyncOnlyBtn_Click"/>
-                            <Button x:Name="PickStablePathBtn" Grid.Column="2" Content="指定 Stable 路徑"
-                                    Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" Click="PickStablePathBtn_Click"/>
-                            <Button x:Name="RetryUnverifiedScoresBtn" Grid.Column="3" Content="↻ 重試未入庫成績"
-                                    Style="{StaticResource SubtleButtonStyle}" Visibility="Collapsed" Click="RetryUnverifiedScoresBtn_Click"/>
-                            <Button x:Name="ToggleLogBtn" Grid.Column="5" Content="▾ 展開詳細預覽 / 紀錄"
-                                    Style="{StaticResource SubtleButtonStyle}" Click="ToggleLogBtn_Click"/>
-                        </Grid>
+                        <DockPanel LastChildFill="True">
+                            <Button x:Name="ToggleLogBtn" DockPanel.Dock="Right" Content="▾ 展開詳細預覽 / 紀錄"
+                                    Style="{StaticResource SubtleButtonStyle}" Padding="10,6" Margin="8,0,0,0"
+                                    VerticalAlignment="Top" Click="ToggleLogBtn_Click"/>
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="CreateShortcutsBtn" Content="建立桌面捷徑（原版圖示）"
+                                        Style="{StaticResource SubtleButtonStyle}" Padding="10,6" Margin="0,0,6,4" Click="CreateShortcutsBtn_Click"/>
+                                <Button x:Name="SyncOnlyBtn" Content="僅執行同步"
+                                        Style="{StaticResource SubtleButtonStyle}" Padding="10,6" Margin="0,0,6,4" Click="SyncOnlyBtn_Click"/>
+                                <Button x:Name="PickStablePathBtn" Content="指定 Stable 路徑"
+                                        Style="{StaticResource SubtleButtonStyle}" Padding="10,6" Margin="0,0,6,4" Click="PickStablePathBtn_Click"/>
+                                <Button x:Name="RetryUnverifiedScoresBtn" Content="↻ 重試未入庫成績"
+                                        Style="{StaticResource SubtleButtonStyle}" Padding="10,6" Margin="0,0,6,4"
+                                        Visibility="Collapsed" Click="RetryUnverifiedScoresBtn_Click"/>
+                            </WrapPanel>
+                        </DockPanel>
                     </StackPanel>
                 </Border>
 
@@ -260,7 +255,8 @@
                             <TextBlock x:Name="StatusText" Text="準備就緒" Foreground="{StaticResource TextSecondaryBrush}"
                                        FontSize="11.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                             <TextBlock x:Name="PathSummaryText" Grid.Column="1" Foreground="{StaticResource TextMutedBrush}"
-                                       FontSize="11" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                                       FontSize="11" Margin="14,0,0,0" MaxWidth="280"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                         </Grid>
                     </StackPanel>
                 </Border>

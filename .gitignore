@@ -22,7 +22,13 @@ coverage/
 
 # Local runtime config, state, backups & staging
 config.json
+config.json*.tmp
+config.json.corrupt
 *_state.json
+*_state.json*.tmp
+*_state.json.corrupt
+*.db*.tmp
+*.osz*.tmp
 OsuDualSync_Backups/
 OsuDualSync_Staging/
 

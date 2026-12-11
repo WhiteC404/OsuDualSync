@@ -40,8 +40,12 @@ The single `OsuDualSync.exe` binary also supports command-line switches directly
 # Sync only without launching a game
 .\OsuDualSync.exe --sync
 
-# Clear sent replay cache so local replays are re-evaluated (can be combined with --launch / --sync)
+# Clear sent replay cache so local replays are re-evaluated (can be combined with --launch / --sync / --dry-run)
 .\OsuDualSync.exe --reset-sent-replays
+
+# Specify a custom config.json path or display CLI usage help
+.\OsuDualSync.exe --config path\to\config.json --dry-run
+.\OsuDualSync.exe --help
 ```
 
 ## Build from Source
@@ -49,10 +53,10 @@ The single `OsuDualSync.exe` binary also supports command-line switches directly
 Requirements: Windows 10/11 (x64) and [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0).
 
 ```powershell
-# Run unit tests, clean publish/, and build release\OsuDualSync.exe (~5.2 MB)
+# Run Release unit tests and package single-file release\OsuDualSync.exe (~5.2 MB)
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1
 
-# Optional: build a fully self-contained single-file exe (~68 MB, no .NET runtime required)
+# Optional: build a self-contained single-file release\OsuDualSync-win-x64-standalone.exe (~68 MB, no .NET runtime required)
 powershell -ExecutionPolicy Bypass -File .\scripts\Build-Publish.ps1 -SelfContained
 
 # Build full solution (Core, GUI, Tests) and run unit tests
@@ -66,11 +70,14 @@ dotnet test OsuDualSync.sln --no-build --nologo
 OsuDualSync/
 ├─ OsuDualSync.sln
 ├─ src/OsuDualSync/            # Core sync engine, binary DB parsers, Realm dynamic reader/writer, CLI
-├─ src/OsuDualSync.Gui/        # Dark WPF launcher & compact quick-launch splash (builds OsuDualSync.exe)
+├─ src/OsuDualSync.Gui/        # Dark WPF launcher & compact quick-launch splash (packaged as release\OsuDualSync.exe)
 ├─ tests/OsuDualSync.Tests/    # xUnit unit tests
 ├─ scripts/
-│  ├─ Build-Publish.ps1        # Runs Release tests and packages release\OsuDualSync.exe
-│  └─ Install-Shortcuts.ps1    # Creates Desktop shortcuts with native osu! icons
+│  ├─ Build-Publish.ps1        # Runs Release tests and packages single-file release\OsuDualSync.exe
+│  ├─ Install-Shortcuts.ps1    # Creates Desktop shortcuts with native osu! icons
+│  ├─ DryRun.bat               # One-click read-only dry-run preview
+│  ├─ Launch-Stable.bat        # Sync and launch osu!stable
+│  └─ Launch-Lazer.bat         # Sync and launch osu!lazer
 ├─ docs/sync-spec.md           # Detailed technical & binary format specification
 └─ CHANGELOG.md
 ```

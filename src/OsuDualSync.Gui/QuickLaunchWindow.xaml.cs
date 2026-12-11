@@ -1,25 +1,37 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace OsuDualSync.Gui;
 
 public partial class QuickLaunchWindow : Window
 {
+    private const int MaxBufferedLogs = 40;
+
     private readonly string _configPath;
     private readonly string _target;
     private readonly bool _resetSentReplays;
     private bool _isSyncing;
 
+    private readonly ConcurrentQueue<string> _recentLogs = new();
+    private readonly object _progressLock = new();
+    private long _progressGeneration;
+    private int _progressUpdateScheduled;
+    private string? _latestProgressStatus;
+    private double? _latestProgressRatio;
+    private long _latestProgressGen;
+
     public QuickLaunchWindow(string configPath, string target, bool resetSentReplays = false)
     {
         InitializeComponent();
         _configPath = configPath;
-        _target = target;
+        _target = target.Trim().ToLowerInvariant();
         _resetSentReplays = resetSentReplays;
 
-        bool isLazer = target.Equals("lazer", StringComparison.OrdinalIgnoreCase);
+        bool isLazer = _target == "lazer";
         TargetTitleText.Text = isLazer ? "osu!lazer" : "osu!stable";
         TargetSubText.Text = isLazer
             ? "OsuDualSync — 同步並自動匯入譜面、成績與收藏夾"
@@ -30,33 +42,73 @@ public partial class QuickLaunchWindow : Window
         Loaded += async (_, _) => await RunQuickSyncAndLaunchAsync();
     }
 
-    private void ReportProgress(string status, double? ratio)
+    private void BufferLog(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        _recentLogs.Enqueue(line);
+        while (_recentLogs.Count > MaxBufferedLogs && _recentLogs.TryDequeue(out _)) { }
+    }
+
+    private void ReportProgress(long generation, string status, double? ratio)
     {
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
-        try
+        lock (_progressLock)
         {
-            Dispatcher.Invoke(() =>
-            {
-                StatusText.Text = status;
-                if (ratio.HasValue)
-                    SplashProgressBar.Value = Math.Clamp(ratio.Value, 0.0, 1.0);
-            });
+            _latestProgressGen = generation;
+            _latestProgressStatus = status;
+            _latestProgressRatio = ratio;
         }
-        catch (TaskCanceledException) { }
+
+        if (Interlocked.Exchange(ref _progressUpdateScheduled, 1) == 0)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ApplyPendingProgress));
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _progressUpdateScheduled, 0);
+            }
+        }
+    }
+
+    private void ApplyPendingProgress()
+    {
+        Interlocked.Exchange(ref _progressUpdateScheduled, 0);
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || !IsLoaded) return;
+
+        string? status;
+        double? ratio;
+        long gen;
+        lock (_progressLock)
+        {
+            gen = _latestProgressGen;
+            status = _latestProgressStatus;
+            ratio = _latestProgressRatio;
+        }
+
+        if (gen != Volatile.Read(ref _progressGeneration))
+            return;
+
+        if (status != null)
+            StatusText.Text = status;
+        if (ratio.HasValue)
+            SplashProgressBar.Value = Math.Clamp(ratio.Value, 0.0, 1.0);
     }
 
     private async Task RunQuickSyncAndLaunchAsync()
     {
+        long opGen = Interlocked.Increment(ref _progressGeneration);
         _isSyncing = true;
         CloseBtn.IsEnabled = false;
         try
         {
-            var cfg = SyncConfig.LoadOrCreate(_configPath);
-            var state = SyncState.Load(cfg.StateFile, _ => { });
-            var engine = new SyncEngine(cfg, _ => { }, ReportProgress);
-
             var plan = await Task.Run(() =>
             {
+                var cfg = SyncConfig.LoadOrCreate(_configPath);
+                var state = SyncState.Load(cfg.StateFile, BufferLog);
+                var engine = new SyncEngine(cfg, BufferLog, (s, r) => ReportProgress(opGen, s, r));
+
                 if (_resetSentReplays)
                 {
                     state.ClearSentReplays();
@@ -80,6 +132,9 @@ public partial class QuickLaunchWindow : Window
             });
 
             _isSyncing = false;
+            Interlocked.Increment(ref _progressGeneration);
+            if (!IsLoaded) return;
+
             CloseBtn.IsEnabled = true;
             SplashProgressBar.Value = 1.0;
             bool hasPendingNote = _target == "lazer" && (plan.SkippedReplaysWaitingForBeatmap > 0 || plan.SkippedReplaysUnverifiedSent > 0);
@@ -89,18 +144,32 @@ public partial class QuickLaunchWindow : Window
             StatusText.Foreground = (Brush)FindResource("SuccessBrush");
 
             await Task.Delay(hasPendingNote ? 1200 : 700);
-            Close();
+            if (IsLoaded)
+                Close();
         }
         catch (Exception ex)
         {
             _isSyncing = false;
+            Interlocked.Increment(ref _progressGeneration);
+            Environment.ExitCode = 1;
+            if (!IsLoaded) return;
+
+            Topmost = false;
             CloseBtn.IsEnabled = true;
             SplashProgressBar.Value = 0;
             StatusText.Text = ex.Message;
             StatusText.Foreground = (Brush)FindResource("DangerBrush");
             TargetSubText.Text = "同步未能完成";
+
+            var logLines = _recentLogs.ToArray();
+            if (logLines.Length > 0)
+            {
+                ErrorLogBox.Text = string.Join(Environment.NewLine, logLines);
+                ErrorLogBox.ScrollToEnd();
+                ErrorLogBorder.Visibility = Visibility.Visible;
+            }
+
             ErrorActionPanel.Visibility = Visibility.Visible;
-            Height = 250;
         }
     }
 
@@ -118,11 +187,14 @@ public partial class QuickLaunchWindow : Window
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton == MouseButtonState.Pressed)
-            DragMove();
+        {
+            try { DragMove(); } catch (InvalidOperationException) { }
+        }
     }
 
     private void OpenMainBtn_Click(object sender, RoutedEventArgs e)
     {
+        Environment.ExitCode = 0;
         var main = new MainWindow(_configPath);
         Application.Current.MainWindow = main;
         main.Show();

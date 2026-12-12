@@ -5,10 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- 支援 Linux x64 的原生 CLI 與互動選單。自動偵測 osu-winello、原生 Lazer 及 XDG 路徑，支援 Linux 硬連結、跨檔案系統複製、Wine 程序保護與批次匯入。WPF 介面維持 Windows 專用。
 - 新增共用 `CliOptions` 參數解析器與 `SyncEngine.RunRealmWriteCopyVerification`，統一 CLI 與單一整合執行檔（`OsuDualSync.exe`）的參數驗證與 `--test-realm-write-copy` 流程。
 - 擴充 `OsuDualSync.Tests` 單元測試，補齊 `StableDb.ReadOsuDb` 三版本格式分支、`ReadScoresDb` Target Practice 分支、`ReadOsrHeader`/快取、`LazerDb` 動態 Realm 讀寫與 `SyncEngine` 端對端流程驗證。
 
 ### Fixed
+- Linux CLI 的唯讀預覽與 Realm 副本驗證不建立設定檔。修正 Linux 下 Windows 路徑分隔符、檔名限制及大小寫比對，並在打包前排除含符號連結的 Linux 譜面目錄。Windows 保留既有設定檔處理、重播掃描與譜面匯出規則。
 - 強化跨程序安全與故障恢復：於 `SyncEngine.Execute` / `LaunchLazer` 加入跨程序具名 `Mutex` 鎖與寫入 `collection.db` / `client.realm` 前二次程序檢查；中途中斷時於 `finally` 落盤已同步狀態避免重複輸出；改採具唯一檔名且 `Flush(flushToDisk: true)` 的原子寫入；備份輪替僅清理標準時間戳目錄且失敗時清除殘留槽位；`SyncConfig.LoadOrCreate` 支援損毀 JSON 備份為 `.corrupt` 並安全回退，且 `storage.ini` 不再覆寫明確指定的有效 `LazerDataDir`。
 - 強化 CLI 嚴格驗證與 GUI 穩定性：`CliOptions.Parse` 拒絕未知參數與互斥主動作組合；`App.xaml.cs` 以 Win32 `GetStdHandle` 修復單一執行檔終端機附加與無 Console 時 `MessageBox` 回退，並加入 `DispatcherUnhandledException` 與設定存檔防呆；`MainWindow` / `QuickLaunchWindow` 改為非阻塞 `Dispatcher.BeginInvoke` 批次紀錄、保留同步紀錄、錯誤時設定 `Environment.ExitCode = 1` 並自適應錯誤詳情高度；`Install-Shortcuts.ps1` 與 `.bat` 腳本補齊 COM 釋放、`-LiteralPath`、錯誤檢查與 `%*` 參數轉發。
 - 強化資料庫與路徑解析防護：`RunRealmWriteCopyVerification` 拒絕 `null` 探針並於雙邊已一致時改寫入合成探針以實際驗證寫入；`LazerDb` 補齊 `GetHashedFilePath` 十六進位白名單、表與欄位型別預檢、同名重複收藏夾跨列彙整、略過空白收藏夾名與鎖定友善錯誤；`StableDb` 依版本解析 `scores.db` 歷史 `onlineScoreId`、將 `MaxCombo` 改以無號 `UInt16` 讀取避免 `>= 32768` 溢位，並於小寫化後執行決定性排序；`HardlinkHelper` 新增 `TrySanitizeRelativePath` 與 UTF-16 代理對安全截斷。

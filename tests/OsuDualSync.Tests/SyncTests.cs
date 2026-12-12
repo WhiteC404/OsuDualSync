@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
 using OsuDualSync;
@@ -134,6 +135,11 @@ public sealed class SyncTests : IDisposable
         Assert.DoesNotContain('?', result);
         Assert.False(result.EndsWith('.'));
         Assert.Equal("untitled", HardlinkHelper.SanitizeFileName("   ...   "));
+        if (OperatingSystem.IsLinux())
+        {
+            string longName = HardlinkHelper.SanitizeFileName(new string('曲', 120));
+            Assert.Equal(new string('曲', 66), longName);
+        }
     }
 
     [Fact]
@@ -180,22 +186,28 @@ public sealed class SyncTests : IDisposable
             new List<LazerFileEntry>
             {
                 new("sub/map.osu", hash1),
+                new(@"sub\map.osu", hash1),
                 new("../../escape.txt", hash2),
+                new(@"..\escape.txt", hash2),
+                new("/rooted.osu", hash1),
+                new(@"C:\absolute.osu", hash2),
                 new("missing.mp3", "cc00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
             });
 
         var (oszName, added, missing) = SyncEngine.ExportLazerSetAsOsz(set, lazerDir, songsDir);
 
         Assert.Equal("123456 Artist - Title.osz", oszName);
-        Assert.Equal(1, added);
+        var expected = OperatingSystem.IsWindows()
+            ? new[] { "sub/map.osu", "rooted.osu" }
+            : new[] { "sub/map.osu" };
+        Assert.Equal(expected.Length, added);
         Assert.Equal(1, missing);
 
         string oszFullPath = Path.Combine(songsDir, oszName);
         Assert.True(File.Exists(oszFullPath));
 
         using var zip = ZipFile.OpenRead(oszFullPath);
-        Assert.Single(zip.Entries);
-        Assert.Equal("sub/map.osu", zip.Entries[0].FullName);
+        Assert.Equal(expected, zip.Entries.Select(entry => entry.FullName));
     }
 
     [Fact]
@@ -497,6 +509,129 @@ public sealed class SyncTests : IDisposable
         Assert.Contains("osu!lazer", names);
     }
 
+    [Fact]
+    public void Windows_PreservesStablePathsAndLazerShellLaunch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string stable = Directory.CreateDirectory(Path.Combine(_tempDir, "Stable")).FullName;
+        string lazer = Directory.CreateDirectory(Path.Combine(_tempDir, "Lazer")).FullName;
+        File.WriteAllText(Path.Combine(stable, "osu!.db"), "");
+        File.WriteAllText(Path.Combine(lazer, "client.realm"), "");
+        string exe = Path.Combine(lazer, "osu!.exe");
+        File.WriteAllText(exe, "");
+        var cfg = new SyncConfig { StableDir = stable, LazerDataDir = lazer, LazerExe = exe };
+        cfg.RefreshDetectedPaths();
+
+        Assert.Equal(Path.Combine(stable, "osu!.exe"), cfg.StableExe);
+        Assert.Equal(exe, cfg.LazerExe);
+        Assert.Equal("osu!", Assert.Single(SyncEngine.GetMonitoredOsuProcessNames(cfg)));
+        Assert.True(HardlinkHelper.TrySanitizeRelativePath(@"/sub\file.osu", out var relative));
+        Assert.Equal(@"sub\file.osu", relative);
+        Assert.Equal(new string('曲', 120), HardlinkHelper.SanitizeFileName(new string('曲', 120)));
+
+        var plan = new SyncPlan();
+        plan.PackedFolderOszPaths["Song"] = @"C:\New Map.osz";
+        Assert.True(plan.PackedFolderOszPaths.ContainsKey("song"));
+        var starts = new List<ProcessStartInfo>();
+        var engine = new SyncEngine(cfg, _ => { });
+        engine.LaunchLazer([], new SyncState(), new SyncPlan(), starts.Add);
+        engine.LaunchLazer([@"C:\New Map.osz"], new SyncState(), plan, starts.Add);
+        Assert.All(starts, start => Assert.Equal(exe, start.FileName));
+        Assert.True(starts[0].UseShellExecute);
+        Assert.Empty(starts[0].ArgumentList);
+        Assert.False(starts[1].UseShellExecute);
+        Assert.Equal(@"C:\New Map.osz", Assert.Single(starts[1].ArgumentList));
+    }
+
+    [Fact]
+    public void Linux_DetectsWinelloAndLazerAndPassesImportPathsAsSeparateArguments()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        string? dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        string? path = Environment.GetEnvironmentVariable("PATH");
+        string stable = Directory.CreateDirectory(Path.Combine(_tempDir, "custom Stable!")).FullName;
+        string lazer = Directory.CreateDirectory(Path.Combine(_tempDir, "custom Lazer")).FullName;
+        string bin = Directory.CreateDirectory(Path.Combine(_tempDir, "test bin")).FullName;
+        string config = Path.Combine(_tempDir, "config.json");
+        File.WriteAllText(Path.Combine(stable, "osu!.db"), "");
+        File.WriteAllText(Path.Combine(lazer, "client.realm"), "");
+        foreach (var name in new[] { "osu-wine", "osu-lazer" })
+        {
+            var script = Path.Combine(bin, name);
+            File.WriteAllText(script, """
+                #!/bin/sh
+                read -r pid name state ppid group session rest < /proc/self/stat
+                [ "$session" = "$$" ] || exit 1
+                printf '%s\n' "$PWD" "$@" > "$0.tmp" && mv "$0.tmp" "$0.out"
+                """);
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        SyncConfig cfg;
+        try
+        {
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", _tempDir);
+            Environment.SetEnvironmentVariable("PATH", bin + Path.PathSeparator + path);
+            cfg = SyncConfig.LoadOrCreate(config, onWarning: null, readOnly: true);
+            Assert.False(File.Exists(config));
+            Assert.Equal(Path.Combine(_tempDir, "osu-wine", "osu!"), cfg.StableDir);
+            Assert.Equal(Path.Combine(_tempDir, "osu"), cfg.LazerDataDir);
+            Assert.Equal(Path.Combine(_tempDir, "OsuDualSync", "OsuDualSync_state.json"), cfg.StateFile);
+            Directory.CreateDirectory(Path.Combine(_tempDir, "osuconfig"));
+            Directory.CreateDirectory(Path.Combine(_tempDir, "osu"));
+            File.WriteAllText(Path.Combine(_tempDir, "osuconfig", "osupath"), stable + "\n");
+            File.WriteAllText(Path.Combine(_tempDir, "osu", "storage.ini"), $"FullPath = \"{lazer}\"\n");
+            cfg = SyncConfig.LoadOrCreate(config);
+            Assert.Equal(stable, cfg.StableDir);
+            Assert.Equal(lazer, cfg.LazerDataDir);
+            Assert.Equal(Path.Combine(bin, "osu-wine"), cfg.StableExe);
+            Assert.Equal(Path.Combine(bin, "osu-lazer"), cfg.LazerExe);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", dataHome);
+            Environment.SetEnvironmentVariable("PATH", path);
+        }
+
+        var engine = new SyncEngine(cfg, _ => { });
+        var imports = new List<string> { "/tmp/新 曲 (1).osz", "/tmp/$score's.osr" };
+        engine.LaunchStable();
+        engine.LaunchLazer(imports, new SyncState(), new SyncPlan());
+        Assert.True(SpinWait.SpinUntil(() => File.Exists(cfg.StableExe + ".out") && File.Exists(cfg.LazerExe + ".out"), 3000));
+        Assert.Equal(new[] { stable }, File.ReadAllLines(cfg.StableExe + ".out"));
+        Assert.Equal(new[] { bin, imports[0], imports[1] }, File.ReadAllLines(cfg.LazerExe + ".out"));
+    }
+
+    [Fact]
+    public void Linux_WineGameProcessBlocksWritesBeforeCleanup()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var names = SyncEngine.GetMonitoredOsuProcessNames();
+        Assert.Contains("osu!.exe", names);
+        Assert.Contains("osu.AppImage", names);
+        string game = Path.Combine(_tempDir, "osu!.exe");
+        File.Copy("/bin/sleep", game);
+        using var process = Process.Start(game, "10")!;
+        try
+        {
+            string staged = Path.Combine(_tempDir, "keep.osz");
+            File.WriteAllText(staged, "keep");
+            var cfg = new SyncConfig { StableDir = _tempDir, StagingDir = _tempDir, StateFile = Path.Combine(_tempDir, "state.json") };
+            var engine = new SyncEngine(cfg, _ => { });
+            var error = Assert.Throws<InvalidOperationException>(() => engine.Execute(new SyncPlan(), new SyncState(), dryRun: false));
+            Assert.Contains("osu! 正在執行", error.Message);
+            Assert.True(File.Exists(staged));
+            Assert.False(File.Exists(cfg.StateFile));
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill();
+            process.WaitForExit();
+        }
+    }
+
     [Theory]
     [InlineData(20140608)] // Legacy format: entry size + byte AR/CS/HP/OD + no star pairs + extra Int16
     [InlineData(20240101)] // Pre-20250107: float AR/CS/HP/OD + double (0x0d) star pairs
@@ -587,7 +722,7 @@ public sealed class SyncTests : IDisposable
         string dataR = Path.Combine(_tempDir, "Data", "r");
         Directory.CreateDirectory(dataR);
 
-        string validOsr = Path.Combine(dataR, "valid.osr");
+        string validOsr = Path.Combine(dataR, "valid.OSR");
         string badOsr = Path.Combine(dataR, "truncated.osr");
         File.WriteAllBytes(badOsr, new byte[10]);
 
@@ -719,12 +854,22 @@ public sealed class SyncTests : IDisposable
         string outsideEscapeDir = Path.Combine(stableDir, "escape_target");
         Directory.CreateDirectory(outsideEscapeDir);
         File.WriteAllText(Path.Combine(outsideEscapeDir, "evil.osu"), "evil");
+        if (OperatingSystem.IsLinux())
+        {
+            Directory.CreateDirectory(Path.Combine(stableDir, "songs", "sibling"));
+            Directory.CreateSymbolicLink(Path.Combine(songsDir, "linked"), outsideEscapeDir);
+            Directory.CreateDirectory(Path.Combine(songsDir, "nested"));
+            File.CreateSymbolicLink(Path.Combine(songsDir, "nested", "link.osu"), Path.Combine(outsideEscapeDir, "evil.osu"));
+        }
 
         WriteSyntheticOsuDb(Path.Combine(stableDir, "osu!.db"), 20250107, "Player", new[]
         {
             ("StableArtist", "StableTitle", "Hard", "aaaa0000000000000000000000000001", "diff.osu", "500 StableArtist - StableTitle", 5001, 500, (byte)0),
             ("EvilArtist", "EvilTitle", "Evil", "aaaa0000000000000000000000000002", "evil.osu", @"..\escape_target", 5002, 501, (byte)0),
             ("DotSlashArtist", "DotSlashTitle", "Dot", "aaaa0000000000000000000000000003", "diff.osu", "./", 5003, 502, (byte)0),
+            ("Other", "Sibling", "Hard", "aaaa0000000000000000000000000004", "diff.osu", "../songs/sibling", 5004, 503, (byte)0),
+            ("Other", "Link", "Hard", "aaaa0000000000000000000000000005", "evil.osu", "linked", 5005, 504, (byte)0),
+            ("Other", "Nested", "Hard", "aaaa0000000000000000000000000006", "link.osu", "nested", 5006, 505, (byte)0),
         });
 
         // Create Lazer realm with 2 active beatmapsets: 1 with real file on disk, 1 with missing file

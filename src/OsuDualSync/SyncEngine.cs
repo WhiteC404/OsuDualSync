@@ -29,8 +29,8 @@ public sealed class SyncPlan
     public int ReplaysPairedWithNewBeatmaps { get; set; }
     public HashSet<string> VerifiedReplaySha256InLazer { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<StableReplayHeader> UnverifiedSentReplays { get; } = new();
-    public Dictionary<string, List<StableReplayHeader>> ReplaysByQueuedFolder { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public Dictionary<string, string> PackedFolderOszPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<StableReplayHeader>> ReplaysByQueuedFolder { get; } = new(HardlinkHelper.PathComparer);
+    public Dictionary<string, string> PackedFolderOszPaths { get; } = new(HardlinkHelper.PathComparer);
 
     public int StableCollectionVersion { get; set; }
     public Dictionary<string, HashSet<string>> MergedCollections { get; } = new(StringComparer.Ordinal);
@@ -90,7 +90,8 @@ public sealed class SyncEngine
             : NormalizePathForMutex(_cfg.StateFile);
 
         string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyMaterial)))[..16];
-        string mutexName = $@"Local\OsuDualSync_Lock_{hash}";
+        string mutexName = $"OsuDualSync_Lock_{hash}";
+        if (OperatingSystem.IsWindows()) mutexName = @"Local\" + mutexName;
 
         var mutex = new Mutex(initiallyOwned: false, name: mutexName);
         bool acquired = false;
@@ -160,9 +161,15 @@ public sealed class SyncEngine
         fullPath = string.Empty;
         try
         {
+            if (OperatingSystem.IsLinux())
+            {
+                relativePath = relativePath.Replace('\\', '/');
+                if (Path.IsPathRooted(relativePath) || (relativePath.Length > 1 && relativePath[1] == ':'))
+                    return false;
+            }
             string resolved = Path.GetFullPath(Path.Combine(baseDir, relativePath))
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (!resolved.StartsWith(fullBaseRootWithSep, StringComparison.OrdinalIgnoreCase))
+            if (!resolved.StartsWith(fullBaseRootWithSep, HardlinkHelper.PathComparison))
                 return false;
             fullPath = resolved;
             return true;
@@ -176,6 +183,8 @@ public sealed class SyncEngine
     public static HashSet<string> GetMonitoredOsuProcessNames(SyncConfig? cfg = null)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "osu!" };
+        if (OperatingSystem.IsLinux())
+            names.UnionWith(["osu!.exe", "osu.AppImage", "osu-wine", "osu-lazer"]);
         if (cfg != null)
         {
             AddExeProcessName(names, cfg.StableExe);
@@ -186,7 +195,10 @@ public sealed class SyncEngine
         static void AddExeProcessName(HashSet<string> target, string? exePath)
         {
             if (string.IsNullOrWhiteSpace(exePath)) return;
-            string name = Path.GetFileNameWithoutExtension(exePath.Trim());
+            string fileName = Path.GetFileName(exePath.Trim().Replace('\\', '/'));
+            if (OperatingSystem.IsLinux() && fileName.Length > 0)
+                target.Add(fileName);
+            string name = Path.GetFileNameWithoutExtension(fileName);
             if (!string.IsNullOrWhiteSpace(name))
                 target.Add(name);
         }
@@ -380,7 +392,7 @@ public sealed class SyncEngine
         {
             var stableGroups = stableMaps
                 .Where(m => !string.IsNullOrWhiteSpace(m.FolderName))
-                .GroupBy(m => m.FolderName, StringComparer.OrdinalIgnoreCase);
+                .GroupBy(m => m.FolderName, HardlinkHelper.PathComparer);
 
             var queuedOnlineSetIds = new HashSet<int>();
             foreach (var grp in stableGroups)
@@ -399,6 +411,13 @@ public sealed class SyncEngine
                     continue;
                 if (setIds.Any(id => queuedOnlineSetIds.Contains(id)))
                     continue;
+
+                // ZipFile follows symlinks. Allow a relocated Songs root, but never pack links below it.
+                if (OperatingSystem.IsLinux() && ContainsSymlinks(fullFolder, fullSongsRoot))
+                {
+                    Log($"[略過] 譜面目錄包含符號連結：{grp.Key}");
+                    continue;
+                }
 
                 foreach (var id in setIds) queuedOnlineSetIds.Add(id);
                 plan.StableFoldersToPackForLazer.Add(new StableFolderToPack(grp.Key, fullFolder, hashes.Count, hashes));
@@ -425,7 +444,7 @@ public sealed class SyncEngine
                     scoreEntries.Select(s => (s.BeatmapMd5.ToLowerInvariant(), s.TimestampTicks)));
             }
 
-            Log("[讀取] Stable Data\\r 重播檔 ...");
+            Log($"[讀取] Stable {Path.Combine("Data", "r")} 重播檔 ...");
             var stableReplays = StableDb.ScanReplays(dataRDir);
             Log($"       掃描到 {stableReplays.Count} 個有效 .osr 重播檔。");
 
@@ -541,6 +560,16 @@ public sealed class SyncEngine
         return plan;
     }
 
+    private static bool ContainsSymlinks(string folder, string songsRoot)
+    {
+        var directory = new DirectoryInfo(folder);
+        for (var current = directory; current != null && current.FullName.Length >= songsRoot.Length; current = current.Parent)
+            if (current.LinkTarget != null) return true;
+
+        return directory.EnumerateFileSystemInfos("*", SearchOption.AllDirectories)
+            .Any(entry => (entry.Attributes & FileAttributes.ReparsePoint) != 0);
+    }
+
     public static bool IsReplayPresentInLazer(
         StableReplayHeader rep,
         HashSet<string> lazerFileHashes,
@@ -636,11 +665,13 @@ public sealed class SyncEngine
         return (merged, addedToStable, hashesAddedToStable, addedToLazer, hashesAddedToLazer);
     }
 
+    private static string HardlinkLabel => OperatingSystem.IsWindows() ? "NTFS 硬連結" : "硬連結";
+
     public void PrintPlanSummary(SyncPlan plan)
     {
         string modeLabel = _cfg.LazerToStableMode == LazerToStableBeatmapMode.Osz
             ? ".osz 自動匯入"
-            : "NTFS 硬連結";
+            : HardlinkLabel;
 
         Log("\n================ 同步差異摘要 ================");
         Log($"  1. 譜面 Lazer  -> Stable ({modeLabel}) : {plan.LazerSetsToHardlinkToStable.Count} 套");
@@ -770,7 +801,7 @@ public sealed class SyncEngine
                     int hardlinkedFiles = 0, copiedFiles = 0, missingFiles = 0, skippedEmptySets = 0;
                     int total = plan.LazerSetsToHardlinkToStable.Count;
 
-                    Log($"[執行] 正在透過 NTFS 硬連結同步 {total} 套譜面到 Stable ...");
+                    Log($"[執行] 正在透過 {HardlinkLabel} 同步 {total} 套譜面到 Stable ...");
                     for (int i = 0; i < total; i++)
                     {
                         var set = plan.LazerSetsToHardlinkToStable[i];
@@ -997,10 +1028,13 @@ public sealed class SyncEngine
                             continue;
                         }
 
-                        string normalizedWin = f.Filename
-                            .Replace('/', Path.DirectorySeparatorChar)
-                            .TrimStart(Path.DirectorySeparatorChar);
-                        if (!TryResolveContainedPath(virtualRoot, virtualRoot, normalizedWin, out var resolved))
+                        string relativePath;
+                        if (OperatingSystem.IsWindows())
+                            relativePath = f.Filename.Replace('/', '\\').TrimStart('\\');
+                        else if (!HardlinkHelper.TrySanitizeRelativePath(f.Filename, out relativePath))
+                            continue;
+
+                        if (!TryResolveContainedPath(virtualRoot, virtualRoot, relativePath, out var resolved))
                             continue; // path traversal / invalid path guard
 
                         string entryName = resolved[virtualRoot.Length..].Replace(Path.DirectorySeparatorChar, '/');
@@ -1034,15 +1068,26 @@ public sealed class SyncEngine
         }
     }
 
+    private static void StartGame(ProcessStartInfo startInfo)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            // Keep the game alive when the launcher's terminal closes.
+            startInfo.ArgumentList.Insert(0, startInfo.FileName);
+            startInfo.FileName = SyncConfig.FindLinuxLauncher("setsid");
+        }
+        using var process = Process.Start(startInfo);
+    }
+
     public void LaunchStable()
     {
         ReportProgress("正在啟動 osu!stable...", 1.0);
         Log($"[啟動] 正在啟動 osu!stable：{_cfg.StableExe}");
-        using var _ = Process.Start(new ProcessStartInfo
+        StartGame(new ProcessStartInfo
         {
             FileName = _cfg.StableExe,
             WorkingDirectory = _cfg.StableDir,
-            UseShellExecute = true,
+            UseShellExecute = OperatingSystem.IsWindows(),
         });
     }
 
@@ -1052,7 +1097,7 @@ public sealed class SyncEngine
         SyncPlan plan,
         Action<ProcessStartInfo>? processStarter = null)
     {
-        Action<ProcessStartInfo> startProcess = processStarter ?? (psi => { using var _ = Process.Start(psi); });
+        Action<ProcessStartInfo> startProcess = processStarter ?? StartGame;
 
         ReportProgress("正在啟動 osu!lazer...", 1.0);
         Log($"[啟動] 正在啟動 osu!lazer：{_cfg.LazerExe}");
@@ -1062,7 +1107,7 @@ public sealed class SyncEngine
             {
                 FileName = _cfg.LazerExe,
                 WorkingDirectory = Path.GetDirectoryName(_cfg.LazerExe),
-                UseShellExecute = true,
+                UseShellExecute = OperatingSystem.IsWindows(),
             });
             return;
         }
@@ -1078,7 +1123,7 @@ public sealed class SyncEngine
         if (deferredReplays.Count > 0)
             Log($"       [提示] 另有 {deferredReplays.Count} 筆重播因單一譜面集重播過多超過單批上限，已自動延後至下次啟動匯入。");
 
-        var replayByPath = new Dictionary<string, StableReplayHeader>(StringComparer.OrdinalIgnoreCase);
+        var replayByPath = new Dictionary<string, StableReplayHeader>(HardlinkHelper.PathComparer);
         foreach (var rep in plan.StableReplaysToImportToLazer)
             replayByPath.TryAdd(rep.FilePath, rep);
 
@@ -1125,7 +1170,7 @@ public sealed class SyncEngine
     private static List<LazerImportGroup> BuildImportGroups(List<string> importFiles, SyncPlan plan)
     {
         var groups = new List<LazerImportGroup>();
-        var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var covered = new HashSet<string>(HardlinkHelper.PathComparer);
 
         foreach (var (folderName, oszPath) in plan.PackedFolderOszPaths)
         {

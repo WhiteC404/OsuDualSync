@@ -10,6 +10,7 @@
 - 擴充 `OsuDualSync.Tests` 單元測試，補齊 `StableDb.ReadOsuDb` 三版本格式分支、`ReadScoresDb` Target Practice 分支、`ReadOsrHeader`/快取、`LazerDb` 動態 Realm 讀寫與 `SyncEngine` 端對端流程驗證。
 
 ### Fixed
+- Linux 還原譜面時略過來源檔或雜湊目錄為符號連結的素材，遇到素材名稱超過 255 個 UTF-8 位元組時略過整套譜面。同步鎖改用實體路徑，避免同一組資料目錄經符號連結重複取得鎖。
 - Linux CLI 的唯讀預覽與 Realm 副本驗證不建立設定檔。修正 Linux 下 Windows 路徑分隔符、檔名限制及大小寫比對，並在打包前排除含符號連結的 Linux 譜面目錄。Windows 保留既有設定檔處理、重播掃描與譜面匯出規則。
 - 強化跨程序安全與故障恢復：於 `SyncEngine.Execute` / `LaunchLazer` 加入跨程序具名 `Mutex` 鎖與寫入 `collection.db` / `client.realm` 前二次程序檢查；中途中斷時於 `finally` 落盤已同步狀態避免重複輸出；改採具唯一檔名且 `Flush(flushToDisk: true)` 的原子寫入；備份輪替僅清理標準時間戳目錄且失敗時清除殘留槽位；`SyncConfig.LoadOrCreate` 支援損毀 JSON 備份為 `.corrupt` 並安全回退，且 `storage.ini` 不再覆寫明確指定的有效 `LazerDataDir`。
 - 強化 CLI 嚴格驗證與 GUI 穩定性：`CliOptions.Parse` 拒絕未知參數與互斥主動作組合；`App.xaml.cs` 以 Win32 `GetStdHandle` 修復單一執行檔終端機附加與無 Console 時 `MessageBox` 回退，並加入 `DispatcherUnhandledException` 與設定存檔防呆；`MainWindow` / `QuickLaunchWindow` 改為非阻塞 `Dispatcher.BeginInvoke` 批次紀錄、保留同步紀錄、錯誤時設定 `Environment.ExitCode = 1` 並自適應錯誤詳情高度；`Install-Shortcuts.ps1` 與 `.bat` 腳本補齊 COM 釋放、`-LiteralPath`、錯誤檢查與 `%*` 參數轉發。

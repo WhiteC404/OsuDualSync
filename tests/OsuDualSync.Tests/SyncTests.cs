@@ -604,6 +604,102 @@ public sealed class SyncTests : IDisposable
     }
 
     [Fact]
+    public void Linux_DataDirectoryAliasesShareOneMutexAndPreserveCase()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        string data = Directory.CreateDirectory(Path.Combine(_tempDir, "Data")).FullName;
+        string alias = Directory.CreateSymbolicLink(Path.Combine(_tempDir, "alias"), data).FullName;
+        string stable = Directory.CreateDirectory(Path.Combine(data, "stable")).FullName;
+        string lazer = Directory.CreateDirectory(Path.Combine(data, "lazer")).FullName;
+        string other = Directory.CreateDirectory(Path.Combine(data, "Stable")).FullName;
+        string lazerAlias = Directory.CreateSymbolicLink(Path.Combine(_tempDir, "lazer-link"), lazer).FullName;
+
+        void WithLock(string stableDir, string lazerDir, Action<ProcessStartInfo> onStart)
+        {
+            var cfg = new SyncConfig { StableDir = stableDir, LazerDataDir = lazerDir, LazerExe = "mock" };
+            new SyncEngine(cfg, _ => { }).LaunchLazer(["map.osz"], new SyncState(), new SyncPlan(), onStart);
+        }
+
+        WithLock(stable, lazer, _ =>
+        {
+            // Named mutexes are reentrant on the owning thread.
+            Exception? conflict = null, independent = null;
+            var contender = new Thread(() =>
+            {
+                conflict = Record.Exception(() => WithLock(Path.Combine(alias, "stable"), lazerAlias, _ => { }));
+                independent = Record.Exception(() => WithLock(other, lazer, _ => { }));
+            });
+            contender.Start();
+            Assert.True(contender.Join(5000));
+            Assert.Contains("另一個 OsuDualSync", Assert.IsType<InvalidOperationException>(conflict).Message);
+            Assert.Null(independent);
+        });
+    }
+
+    [Theory]
+    [InlineData(LazerToStableBeatmapMode.Hardlink)]
+    [InlineData(LazerToStableBeatmapMode.Osz)]
+    public void Linux_RejectsLinkedSourcesAndSkipsOverlongSetsBeforeWriting(LazerToStableBeatmapMode mode)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var cfg = new SyncConfig
+        {
+            StableDir = Directory.CreateDirectory(Path.Combine(_tempDir, "stable")).FullName,
+            LazerDataDir = Directory.CreateDirectory(Path.Combine(_tempDir, "lazer")).FullName,
+            StateFile = Path.Combine(_tempDir, "test_state.json"),
+            StagingDir = Path.Combine(_tempDir, "staging"),
+            LazerToStableMode = mode,
+        };
+        string hash = new('a', 64), linkHash = new('b', 64), parentHash = new('c', 64);
+        string source = LazerDb.GetHashedFilePath(cfg.LazerDataDir, hash);
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        File.WriteAllText(source, "beatmap");
+        string outside = Directory.CreateDirectory(Path.Combine(_tempDir, "outside")).FullName;
+        string external = Path.Combine(outside, parentHash);
+        File.WriteAllText(external, "must not be exported");
+        string link = LazerDb.GetHashedFilePath(cfg.LazerDataDir, linkHash);
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        File.CreateSymbolicLink(link, external);
+        string parent = Path.GetDirectoryName(LazerDb.GetHashedFilePath(cfg.LazerDataDir, parentHash))!;
+        Directory.CreateDirectory(Path.GetDirectoryName(parent)!);
+        Directory.CreateSymbolicLink(parent, outside);
+        Assert.Throws<IOException>(() => HardlinkHelper.LinkOrCopy(link, Path.Combine(_tempDir, "direct")));
+
+        string limit = new string('曲', 85);
+        Assert.True(HardlinkHelper.TrySanitizeRelativePath(limit, out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath(limit + "x", out _));
+        Assert.False(HardlinkHelper.TrySanitizeRelativePath("CON." + new string('a', 251), out _));
+        var plan = new SyncPlan();
+        LazerBeatmapSetInfo AddSet(int id, params LazerFileEntry[] entries)
+        {
+            var set = new LazerBeatmapSetInfo(Guid.NewGuid(), id, "Artist", "Title", false, ["md5"], [.. entries]);
+            plan.LazerSetsToHardlinkToStable.Add(set);
+            return set;
+        }
+        AddSet(1, new LazerFileEntry("map.osu", linkHash));
+        AddSet(2, new LazerFileEntry("map.osu", parentHash));
+        AddSet(3, new("first.osu", hash), new(limit + "x/sub.osu", hash));
+        var valid = AddSet(4, new LazerFileEntry(limit + "/map.osu", hash));
+        var log = new List<string>();
+        new SyncEngine(cfg, log.Add).Execute(plan, new SyncState(), dryRun: false, stageForLazer: false);
+
+        Assert.Contains(log, line => line.Contains("255"));
+        var saved = Assert.Single(SyncState.Load(cfg.StateFile).LazerSetToStableFolder);
+        Assert.Equal(valid.Id.ToString(), saved.Key);
+        string result = Assert.Single(Directory.EnumerateFileSystemEntries(Path.Combine(cfg.StableDir, "Songs")));
+        Assert.Equal(saved.Value, Path.GetFileName(result));
+        if (mode == LazerToStableBeatmapMode.Hardlink)
+            Assert.Equal("beatmap", File.ReadAllText(Path.Combine(result, limit, "map.osu")));
+        else
+        {
+            using var zip = ZipFile.OpenRead(result);
+            Assert.Equal(limit + "/map.osu", Assert.Single(zip.Entries).FullName);
+        }
+    }
+
+    [Fact]
     public void Linux_WineGameProcessBlocksWritesBeforeCleanup()
     {
         if (!OperatingSystem.IsLinux()) return;

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -123,9 +124,28 @@ public sealed class SyncEngine
         }
     }
 
+    [DllImport("libc", EntryPoint = "realpath", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.LPUTF8Str)]
+    private static extern string? RealPath(string path, IntPtr buffer);
+
     private static string NormalizePathForMutex(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        if (OperatingSystem.IsLinux())
+        {
+            string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            if (RealPath(full, IntPtr.Zero) is string resolved)
+                return resolved;
+
+            // The state file may not exist on the first launch.
+            const int ENOENT = 2;
+            if (Marshal.GetLastPInvokeError() == ENOENT && Path.GetDirectoryName(full) is string parent
+                && RealPath(parent, IntPtr.Zero) is string realParent)
+                return Path.Combine(realParent, Path.GetFileName(full));
+
+            throw new IOException($"無法解析同步鎖定路徑：{full}");
+        }
+
         try
         {
             return Path.GetFullPath(path)
@@ -382,7 +402,8 @@ public sealed class SyncEngine
                         continue;
                 }
 
-                plan.LazerSetsToHardlinkToStable.Add(set);
+                if (!SkipOversizedSet(set, _log))
+                    plan.LazerSetsToHardlinkToStable.Add(set);
             }
         }
 
@@ -558,6 +579,34 @@ public sealed class SyncEngine
 
         ReportProgress("掃描完成", 1.0);
         return plan;
+    }
+
+    private static bool SkipOversizedSet(LazerBeatmapSetInfo set, Action<string>? log)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        foreach (var file in set.Files)
+        {
+            // Sanitizing Windows device names can add a one-byte prefix.
+            if (Encoding.UTF8.GetByteCount(file.Filename) < 255) continue;
+            HardlinkHelper.TrySanitizeRelativePath(file.Filename, out _, out bool tooLong);
+            if (!tooLong) continue;
+            log?.Invoke($"[略過] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 的檔名或目錄名超過 255 個 UTF-8 位元組：{file.Filename}");
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsUsableLazerSource(string lazerDataDir, string source)
+    {
+        if (!File.Exists(source)) return false;
+        if (!OperatingSystem.IsLinux()) return true;
+
+        // Allow an alias for LazerDataDir itself, but no links in its hashed file tree.
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(lazerDataDir));
+        for (string? part = Path.GetFullPath(source); part != root; part = Path.GetDirectoryName(part))
+            if (part == null || File.GetAttributes(part).HasFlag(FileAttributes.ReparsePoint))
+                return false;
+        return true;
     }
 
     private static bool ContainsSymlinks(string folder, string songsRoot)
@@ -784,7 +833,7 @@ public sealed class SyncEngine
                             state.LazerSetToStableFolder[set.Id.ToString()] = oszName;
                             stateDirty = true;
                         }
-                        else
+                        else if (!SkipOversizedSet(set, _log))
                         {
                             skippedEmptySets++;
                             Log($"       [警告] 譜面 [{set.OnlineId}] {set.Artist} - {set.Title} 無可用檔案（缺檔 {missing}），已略過且未寫入同步紀錄。");
@@ -805,6 +854,7 @@ public sealed class SyncEngine
                     for (int i = 0; i < total; i++)
                     {
                         var set = plan.LazerSetsToHardlinkToStable[i];
+                        if (SkipOversizedSet(set, _log)) continue;
                         ReportProgress($"正在建立硬連結 ({i + 1}/{total})...", 0.15 + 0.35 * (i + 1) / total);
 
                         string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
@@ -837,7 +887,7 @@ public sealed class SyncEngine
                                 continue;
                             }
 
-                            if (!File.Exists(src))
+                            if (!IsUsableLazerSource(_cfg.LazerDataDir, src))
                             {
                                 missingFiles++;
                                 setMissing++;
@@ -984,6 +1034,7 @@ public sealed class SyncEngine
         string lazerDataDir,
         string targetSongsDir)
     {
+        if (SkipOversizedSet(set, null)) return (string.Empty, 0, 0);
         Directory.CreateDirectory(targetSongsDir);
 
         string prefix = set.OnlineId > 0 ? set.OnlineId.ToString() : $"lazer_{set.Id.ToString("N")[..8]}";
@@ -1022,7 +1073,7 @@ public sealed class SyncEngine
                             continue;
                         }
 
-                        if (!File.Exists(src))
+                        if (!IsUsableLazerSource(lazerDataDir, src))
                         {
                             missingFiles++;
                             continue;

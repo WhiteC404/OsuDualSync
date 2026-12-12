@@ -37,6 +37,8 @@ Run `OsuDualSync` without arguments to open the menu and create `~/.config/OsuDu
 
 The defaults respect `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. For other setups, set absolute Linux paths in the config. Point `StableExe` at an executable launcher for the correct Wine prefix. `LazerExe` can be an executable AppImage or a script that forwards all arguments with `"$@"`. Hardlinks share edits between clients. Choose `Osz` before editing maps in Stable if you need separate files.
 
+Linux resolves directory aliases before locking a sync. Both restore modes skip source files reached through symlinks inside the Lazer data directory. If a sanitized asset filename or directory name exceeds 255 UTF-8 bytes, the preview reports it and the sync skips the entire beatmapset to avoid a partial restore.
+
 ### Windows prebuilt binary
 
 1. Ensure [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) is installed (Windows will prompt with a direct download link if missing).

@@ -21,6 +21,9 @@ public static class HardlinkHelper
     /// </summary>
     public static bool LinkOrCopy(string existingPath, string destPath)
     {
+        if (OperatingSystem.IsLinux() && new FileInfo(existingPath).LinkTarget != null)
+            throw new IOException($"拒絕連結或複製符號連結：{existingPath}");
+
         var parent = Path.GetDirectoryName(destPath);
         if (!string.IsNullOrEmpty(parent))
             Directory.CreateDirectory(parent);
@@ -74,8 +77,12 @@ public static class HardlinkHelper
     /// Windows-illegal filename characters (including ':'), trailing dots/spaces, and reserved device names.
     /// </summary>
     public static bool TrySanitizeRelativePath(string? relativePath, out string sanitized)
+        => TrySanitizeRelativePath(relativePath, out sanitized, out _);
+
+    internal static bool TrySanitizeRelativePath(string? relativePath, out string sanitized, out bool tooLong)
     {
         sanitized = string.Empty;
+        tooLong = false;
         if (string.IsNullOrWhiteSpace(relativePath))
             return false;
 
@@ -105,6 +112,12 @@ public static class HardlinkHelper
 
             if (IsReservedWindowsName(seg))
                 seg = "_" + seg;
+
+            if (OperatingSystem.IsLinux() && Encoding.UTF8.GetByteCount(seg) > 255)
+            {
+                tooLong = true;
+                return false;
+            }
 
             cleanSegments.Add(seg);
         }

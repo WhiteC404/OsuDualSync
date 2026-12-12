@@ -43,6 +43,8 @@
 4. 檔案還原與安全防護：
    - Windows 沿用既有規則，移除開頭的分隔符號，再檢查完整路徑是否仍在目標內。硬連結模式清理 Windows 禁用字元和保留名稱，`.osz` 保留原有封裝檔名。
    - Linux 兩種模式均辨識 `/` 與 `\`，拒絕絕對路徑、磁碟機前綴與 `..`，並清理 Windows 禁用字元和保留名稱以相容 Wine。Linux 產生的譜面目錄及檔名主體最多 200 個 UTF-8 位元組，預留暫存檔後綴空間。
+   - Linux 逐段檢查清理後的素材路徑，包含 Windows 保留名稱加上的 `_`。任一段超過 255 個 UTF-8 位元組時，預覽會列出原因，同步會在寫入第一個檔案前略過整套譜面，保留原始素材間的檔名參照。
+   - Linux 允許 `LazerDataDir` 本身是符號連結。若其下的 `files`、雜湊子目錄或來源檔案是符號連結，硬連結、備援複製及 `.osz` 匯出均將該來源視為缺檔。
    - 來源檔案位於 `LazerDataDir\files\<hash[0]>\<hash[0..2]>\<hash>`；缺檔則計數略過。
    - **Hardlink 模式（預設）**：驗證目標路徑位於資料夾前綴之內（Path Traversal 防護），呼叫 `HardlinkHelper.LinkOrCopy(src, dest)` 建立硬連結。
    - **`.osz` 模式（`LazerToStableMode = Osz`）**：經同樣的路徑遍歷防護後，將檔案以 `CompressionLevel.NoCompression` 寫入 `Songs\<name>.osz.tmp` 再以 `File.Move(..., overwrite: true)` 原子替換為 `.osz`，供 Stable 啟動時自動靜默解壓（不觸發手動修改提示且免按 `F5`）。
@@ -210,6 +212,7 @@
 1. **程序鎖定保護**。同步寫入前呼叫 `SyncEngine.IsOsuRunning(cfg)`，透過 `Process.GetProcessesByName` 檢查 `osu!` 與設定的兩個啟動器名稱，任一符合即中止。Linux 另檢查 Wine 的 `osu!.exe`、`osu.AppImage`、`osu-wine` 和 `osu-lazer`，並保留自訂啟動器的完整檔名供比對。
 2. **自動備份與輪替**：寫入 `collection.db` 或 `client.realm` 前，僅於至少存在一個待備份檔案時建立 `BackupDir\yyyyMMdd_HHmmss_fff\` 槽位備份實際將被修改的資料庫（避免空備份擠掉歷史真實備份），並依時間倒序僅保留最新 `MaxBackupsToKeep` 份。
 3. **副本驗證**：任何涉及 `client.realm` 讀寫或套件升級的變更，皆須通過 `--test-realm-write-copy`（共用 `SyncEngine.RunRealmWriteCopyVerification`），確保寫入前後 `SchemaVersion`、`BeatmapSet` 數與 `Score` 數一致。
+4. **同步互斥鎖**。Linux 使用 `realpath(3)` 解析 Stable 與 Lazer 目錄（含上層符號連結），依區分大小寫的實體路徑組合產生鎖名。相同目錄組合的多個別名共用同一把鎖。Windows 沿用原有的路徑正規化與 `Local\` 鎖名。
 
 ---
 

@@ -42,6 +42,9 @@ public sealed class SyncConfig
     };
 
     public static SyncConfig LoadOrCreate(string configPath, Action<string>? onWarning = null)
+        => LoadOrCreate(configPath, onWarning, readOnly: false);
+
+    public static SyncConfig LoadOrCreate(string configPath, Action<string>? onWarning, bool readOnly)
     {
         if (File.Exists(configPath))
         {
@@ -54,6 +57,7 @@ public sealed class SyncConfig
             }
             catch (Exception ex)
             {
+                if (readOnly) throw;
                 string corruptPath = configPath + ".corrupt";
                 try { File.Copy(configPath, corruptPath, overwrite: true); } catch { }
                 (onWarning ?? Console.Error.WriteLine)(
@@ -66,7 +70,7 @@ public sealed class SyncConfig
 
         var fresh = new SyncConfig();
         fresh.RefreshDetectedPaths();
-        fresh.Save(configPath);
+        if (!readOnly) fresh.Save(configPath);
         return fresh;
     }
 
@@ -105,8 +109,11 @@ public sealed class SyncConfig
 
     public void RefreshDetectedPaths()
     {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+            OperatingSystem.IsLinux() ? Environment.SpecialFolderOption.DoNotVerify : Environment.SpecialFolderOption.None);
+        string appData = OperatingSystem.IsLinux()
+            ? localAppData
+            : Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
 
         // 1. Detect osu!stable directory & executable (only override if missing or invalid)
         if (string.IsNullOrWhiteSpace(StableDir) || !IsValidStableDir(StableDir))
@@ -120,10 +127,12 @@ public sealed class SyncConfig
 
         if (string.IsNullOrWhiteSpace(StableExe) || !File.Exists(StableExe))
         {
-            StableExe = Path.Combine(StableDir, "osu!.exe");
+            StableExe = OperatingSystem.IsLinux()
+                ? FindLinuxLauncher("osu-wine")
+                : Path.Combine(StableDir, "osu!.exe");
         }
 
-        // 2. Auto-read %APPDATA%\osu\storage.ini only if LazerDataDir is missing or has no client.realm
+        // 2. Only consult storage.ini when the configured client.realm is missing.
         string defaultLazerDataDir = Path.Combine(appData, "osu");
         bool hasValidConfiguredLazerDir =
             !string.IsNullOrWhiteSpace(LazerDataDir)
@@ -167,7 +176,12 @@ public sealed class SyncConfig
         }
 
         // 3. Detect osu!lazer executable
-        if (string.IsNullOrWhiteSpace(LazerExe) || !File.Exists(LazerExe))
+        if (OperatingSystem.IsLinux())
+        {
+            if (string.IsNullOrWhiteSpace(LazerExe) || !File.Exists(LazerExe))
+                LazerExe = FindLinuxLauncher("osu-lazer");
+        }
+        else if (string.IsNullOrWhiteSpace(LazerExe) || !File.Exists(LazerExe))
         {
             string currentExe = Path.Combine(localAppData, "osulazer", "current", "osu!.exe");
             string rootExe = Path.Combine(localAppData, "osulazer", "osu!.exe");
@@ -234,7 +248,7 @@ public sealed class SyncConfig
         {
             string fullLazer = Path.GetFullPath(lazerDataDir).TrimEnd(Path.DirectorySeparatorChar);
             string defaultRoaming = Path.GetFullPath(Path.Combine(appData, "osu")).TrimEnd(Path.DirectorySeparatorChar);
-            if (!fullLazer.Equals(defaultRoaming, StringComparison.OrdinalIgnoreCase))
+            if (!fullLazer.Equals(defaultRoaming, HardlinkHelper.PathComparison))
             {
                 string? parent = Path.GetDirectoryName(fullLazer);
                 if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
@@ -253,6 +267,18 @@ public sealed class SyncConfig
 
     private static string? DetectStableDirectory(string localAppData)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            string pathFile = Path.Combine(localAppData, "osuconfig", "osupath");
+            if (File.Exists(pathFile))
+            {
+                string dir = File.ReadAllText(pathFile).Trim();
+                if (Path.IsPathFullyQualified(dir) && IsValidStableDir(dir))
+                    return dir;
+            }
+            return Path.Combine(localAppData, "osu-wine", "osu!");
+        }
+
         // Try Windows protocol handler registry keys first (works regardless of install drive/folder)
         if (OperatingSystem.IsWindows())
         {
@@ -280,6 +306,23 @@ public sealed class SyncConfig
         }
 
         return null;
+    }
+
+    internal static bool IsLinuxLauncher(string path)
+    {
+        const UnixFileMode executable = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+        return OperatingSystem.IsLinux() && Path.IsPathFullyQualified(path) && File.Exists(path)
+            && !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            && (File.GetUnixFileMode(path) & executable) != 0;
+    }
+
+    internal static string FindLinuxLauncher(string name)
+    {
+        string userBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin");
+        var dirs = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator);
+        return dirs.Append(userBin).Where(Path.IsPathFullyQualified)
+            .Select(dir => Path.Combine(dir, name))
+            .FirstOrDefault(IsLinuxLauncher) ?? name;
     }
 
     private static IEnumerable<string> ReadStableExeFromRegistry()
@@ -378,6 +421,9 @@ public sealed class SyncState
     }
 
     public static SyncState Load(string path, Action<string>? onWarning = null)
+        => Load(path, onWarning, readOnly: false);
+
+    internal static SyncState Load(string path, Action<string>? onWarning, bool readOnly)
     {
         if (!File.Exists(path)) return new SyncState();
         try
@@ -394,6 +440,7 @@ public sealed class SyncState
         }
         catch (Exception ex)
         {
+            if (readOnly) throw;
             string corruptPath = path + ".corrupt";
             try { File.Copy(path, corruptPath, overwrite: true); } catch { }
             (onWarning ?? Console.Error.WriteLine)(

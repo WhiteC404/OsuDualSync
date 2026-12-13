@@ -45,7 +45,7 @@ public static class StableDb
 {
     private sealed record ReplayCacheEntry(long Length, long LastWriteTicksUtc, StableReplayHeader? Header);
 
-    private static readonly ConcurrentDictionary<string, ReplayCacheEntry> ReplayCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, ReplayCacheEntry> ReplayCache = new(HardlinkHelper.PathComparer);
 
     public static void ClearReplayCache() => ReplayCache.Clear();
 
@@ -388,9 +388,12 @@ public static class StableDb
         var dirInfo = new DirectoryInfo(dataRDir);
         string fullDirPrefix = dirInfo.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                                + Path.DirectorySeparatorChar;
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenPaths = new HashSet<string>(HardlinkHelper.PathComparer);
 
-        foreach (var fi in dirInfo.EnumerateFiles("*.osr", SearchOption.TopDirectoryOnly))
+        var files = OperatingSystem.IsLinux()
+            ? dirInfo.EnumerateFiles("*.osr", new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = FileAttributes.ReparsePoint })
+            : dirInfo.EnumerateFiles("*.osr", SearchOption.TopDirectoryOnly);
+        foreach (var fi in files)
         {
             seenPaths.Add(fi.FullName);
             try
@@ -422,7 +425,7 @@ public static class StableDb
         // Prune cache entries for .osr files deleted from this directory
         foreach (var key in ReplayCache.Keys)
         {
-            if (key.StartsWith(fullDirPrefix, StringComparison.OrdinalIgnoreCase) && !seenPaths.Contains(key))
+            if (key.StartsWith(fullDirPrefix, HardlinkHelper.PathComparison) && !seenPaths.Contains(key))
             {
                 ReplayCache.TryRemove(key, out _);
             }

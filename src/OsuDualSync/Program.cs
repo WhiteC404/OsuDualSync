@@ -24,10 +24,13 @@ if (opts.ValidationError != null)
 
 try
 {
-    string baseDir = AppContext.BaseDirectory;
+    string baseDir = OperatingSystem.IsLinux()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify), "OsuDualSync")
+        : AppContext.BaseDirectory;
     string configPath = opts.CustomConfigPath ?? Path.Combine(baseDir, "config.json");
-    var cfg = SyncConfig.LoadOrCreate(configPath, Console.Error.WriteLine);
-    var state = SyncState.Load(cfg.StateFile, Console.Error.WriteLine);
+    bool readOnly = OperatingSystem.IsLinux() && (dryRun || opts.TestRealmWriteCopy) && !opts.ResetSentReplays;
+    var cfg = SyncConfig.LoadOrCreate(configPath, Console.Error.WriteLine, readOnly);
+    var state = SyncState.Load(cfg.StateFile, Console.Error.WriteLine, readOnly);
     var engine = new SyncEngine(cfg);
     if (opts.ResetSentReplays)
     {
@@ -52,6 +55,8 @@ try
         Console.WriteLine("==============================================");
         Console.WriteLine($"  Stable 目錄 : {cfg.StableDir}");
         Console.WriteLine($"  Lazer  目錄 : {cfg.LazerDataDir}");
+        if (OperatingSystem.IsLinux())
+            Console.WriteLine($"  設定檔      : {configPath}");
         Console.WriteLine("----------------------------------------------");
         Console.WriteLine("  [1] 同步並啟動 osu!stable");
         Console.WriteLine("  [2] 同步並啟動 osu!lazer（自動匯入新圖與重播）");
@@ -70,6 +75,18 @@ try
         }
         Console.WriteLine();
     }
+
+    if (OperatingSystem.IsLinux() && launchTarget != null)
+    {
+        string launcher = launchTarget == "stable" ? cfg.StableExe : cfg.LazerExe;
+        if (!SyncConfig.IsLinuxLauncher(launcher))
+            throw new InvalidOperationException($"找不到可執行的 Linux 啟動器「{launcher}」，請檢查 {configPath} 的 StableExe 或 LazerExe。");
+        if (!Path.IsPathFullyQualified(SyncConfig.FindLinuxLauncher("setsid")))
+            throw new InvalidOperationException("找不到 setsid，請先安裝 util-linux。");
+    }
+
+    if (OperatingSystem.IsLinux() && dryRun && SyncEngine.IsOsuRunning(cfg))
+        Console.WriteLine("[提示] 偵測到 osu! 正在執行，可預覽差異。同步前請關閉兩個遊戲。");
 
     var plan = engine.Analyze(state);
     engine.PrintPlanSummary(plan);

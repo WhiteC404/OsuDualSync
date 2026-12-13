@@ -7,8 +7,8 @@
 ## 1. 設計目標與核心原則
 
 1. **只做安全增補，不做破壞性同步**：譜面、成績與收藏夾皆採「增量補齊 / 聯集合併」，不執行刪除傳播，避免單邊誤刪造成雙邊資料遺失。
-2. **同槽零空間冗餘**：當 `osu!lazer` 與 `osu!stable` 位於同一個 NTFS 磁碟區時，Lazer → Stable 譜面還原優先使用 Win32 `CreateHardLinkW` 建立硬連結；僅於跨磁碟區或單檔連結數超限（>1023）時自動回退為 `File.Copy`。
-3. **複雜表單交由官方本體處理**：`osu!lazer` 的 Realm Schema 隨版本頻繁異動，因此譜面與成績匯入一律透過 `osu!.exe` CLI 參數委派給官方本體，不直接寫入 `BeatmapSet` 或 `Score`。
+2. **共用譜面檔案**。Lazer → Stable 還原優先使用 Windows 的 `CreateHardLinkW` 或 Linux 的 `link(2)`。跨檔案系統、跨 Btrfs 子磁碟區或連結失敗時改用 `File.Copy`。透過硬連結就地修改內容會影響兩端，需要獨立編輯時可選 `Osz`。
+3. **交由官方本體匯入**。譜面與成績一律透過 `LazerExe` 的 CLI 參數委派給官方本體，不直接寫入 `BeatmapSet` 或 `Score`。
 4. **寫前必檢、寫前必備份**：所有實質寫入皆受限於程序鎖定檢查、備份與輪替、以及 Realm 欄位預檢。
 
 ---
@@ -17,7 +17,7 @@
 
 | 項目 | 方向 | 機制 | 修改目標 | 預設開關 |
 | :--- | :--- | :--- | :--- | :--- |
-| 譜面 | Lazer → Stable | 讀取 `client.realm` + `files/`，依 `LazerToStableMode` 採 NTFS Hardlink（預設，失敗回退複製）或無壓縮 `.osz` 匯出至 `Songs/` | `StableDir\Songs\*`、`StateFile` | `SyncBeatmapsLazerToStable = true`<br>`LazerToStableMode = Hardlink` |
+| 譜面 | Lazer → Stable | 讀取 `client.realm` + `files/`，依 `LazerToStableMode` 採 Hardlink（預設，失敗回退複製）或無壓縮 `.osz` 匯出至 `Songs/` | `StableDir/Songs/*`、`StateFile` | `SyncBeatmapsLazerToStable = true`<br>`LazerToStableMode = Hardlink` |
 | 譜面 | Stable → Lazer | 將缺少譜面打包為無壓縮 `.osz` 至 `StagingDir`，由 `osu!lazer` CLI 分批匯入 | `StagingDir\*.osz` → Lazer 本體匯入 | `SyncBeatmapsStableToLazer = true` |
 | 本機成績 | Stable → Lazer | 比對 `scores.db` 與 `Data\r\*.osr`，由 `osu!lazer` CLI 分批匯入 | Lazer 本體匯入、`StateFile` | `SyncScoresStableToLazer = true` |
 | 本機成績 | Lazer → Stable | **不支援**（Lazer Mod／計分模型不相容且直接寫入 `scores.db` 具重置風險） | — | — |
@@ -29,7 +29,7 @@
 
 分析階段由 `SyncEngine.Analyze(SyncState)` 執行，純唯讀且不修改任何檔案；執行階段由 `SyncEngine.Execute(plan, state, dryRun, stageForLazer)` 負責。
 
-### 3.1 譜面：Lazer → Stable（NTFS Hardlink / `.osz` 可切換）
+### 3.1 譜面：Lazer → Stable（Hardlink / `.osz` 可切換）
 
 1. 從 `client.realm` 讀取所有 `DeletePending == false` 的 `BeatmapSet`。
 2. 略過以下項目：
@@ -41,6 +41,10 @@
    - 前綴：`OnlineID > 0` 使用 `OnlineID`，否則使用 `lazer_<Guid前8碼>`。
    - 清理：`HardlinkHelper.SanitizeFileName($"{prefix} {Artist} - {Title}")`，衝突時依序附加 ` (1)`、` (2)` ...。
 4. 檔案還原與安全防護：
+   - Windows 沿用既有規則，移除開頭的分隔符號，再檢查完整路徑是否仍在目標內。硬連結模式清理 Windows 禁用字元和保留名稱，`.osz` 保留原有封裝檔名。
+   - Linux 兩種模式均辨識 `/` 與 `\`，拒絕絕對路徑、磁碟機前綴與 `..`，並清理 Windows 禁用字元和保留名稱以相容 Wine。Linux 產生的譜面目錄及檔名主體最多 200 個 UTF-8 位元組，預留暫存檔後綴空間。
+   - Linux 逐段檢查清理後的素材路徑，包含 Windows 保留名稱加上的 `_`。任一段超過 255 個 UTF-8 位元組時，預覽會列出原因，同步會在寫入第一個檔案前略過整套譜面，保留原始素材間的檔名參照。
+   - Linux 允許 `LazerDataDir` 本身是符號連結。若其下的 `files`、雜湊子目錄或來源檔案是符號連結，硬連結、備援複製及 `.osz` 匯出均將該來源視為缺檔。
    - 來源檔案位於 `LazerDataDir\files\<hash[0]>\<hash[0..2]>\<hash>`；缺檔則計數略過。
    - **Hardlink 模式（預設）**：驗證目標路徑位於資料夾前綴之內（Path Traversal 防護），呼叫 `HardlinkHelper.LinkOrCopy(src, dest)` 建立硬連結。
    - **`.osz` 模式（`LazerToStableMode = Osz`）**：經同樣的路徑遍歷防護後，將檔案以 `CompressionLevel.NoCompression` 寫入 `Songs\<name>.osz.tmp` 再以 `File.Move(..., overwrite: true)` 原子替換為 `.osz`，供 Stable 啟動時自動靜默解壓（不觸發手動修改提示且免按 `F5`）。
@@ -49,7 +53,7 @@
 
 ### 3.2 譜面：Stable → Lazer（`.osz` 打包與匯入）
 
-1. 將 `osu!.db` 紀錄依 `FolderName`（忽略大小寫）分組，先驗證解析後完整路徑位於 `StableDir\Songs\` 根目錄內（Path Traversal 防護），再略過實體目錄不存在或無有效 MD5 的分組。
+1. 將 `osu!.db` 紀錄依 `FolderName` 分組，先驗證完整路徑位於 `StableDir/Songs/` 內，再略過目錄不存在或無有效 MD5 的分組。Windows 路徑忽略大小寫，Linux 區分大小寫。Linux 可將整個 `Songs` 連到其他位置，分析時會略過其下經過或含有符號連結的譜面資料夾。
 2. 僅當該資料夾內**所有**難度 MD5 與正數 `BeatmapSetId`（`> 0`）皆不存在於 Lazer（且尚未於本批次排入相同 `BeatmapSetId`）時，排入 `StableFoldersToPackForLazer`（避免 Stable 內同時存在同 `OnlineID` 的新舊兩版資料夾時，導致 Lazer 匯入互蓋的無限迴圈；未上傳自製圖 `BeatmapSetId <= 0` 仍純以 MD5 比對）。
 3. 執行階段在任何非乾跑同步（包含 `--launch stable`、`--launch lazer` 與 `--sync`）且確認 `osu!` 未執行時皆會自動清理 `StagingDir` 內殘留的舊 `*.osz`（GUI 啟動掃描且未偵測到 `osu!` 時亦會自動回收）；僅在 `stageForLazer == true`（即 `--launch lazer` 或 `--sync`）時執行打包，`--launch stable` 會略過打包以避免無謂磁碟 I/O：
    - 檔名經 `SanitizeFileName(folderName, maxLength: 100)` 清理（含 Windows 保留裝置名稱前綴保護），衝突時遞增 `_1`、`_2` ...。
@@ -57,7 +61,7 @@
 
 ### 3.3 本機成績：Stable → Lazer（`.osr` 匯入）
 
-1. 掃描 `StableDir\Data\r\*.osr`（僅頂層目錄），解析 `.osr` 檔頭並計算整檔 SHA-256；小於 30 bytes、缺少 `BeatmapMd5` 或讀取例外者安全略過。
+1. 掃描 `StableDir/Data/r/*.osr`（僅頂層，副檔名不分大小寫，Linux 另略過符號連結），解析 `.osr` 檔頭並計算整檔 SHA-256。小於 30 bytes、缺少 `BeatmapMd5` 或讀取例外者安全略過。
 2. 過濾規則：
    - `TotalScore <= 0`：略過。
    - **本機成績過濾**：當 `OnlySyncScoresInScoresDb == true` 且 `scores.db` 存在時，重播必須命中 `scores.db` 的 `ReplayMd5` 或 `(BeatmapMd5, TimestampTicks)`，否則計入 `SkippedReplaysNotInScoresDb`（藉此排除觀戰或外部下載重播）。
@@ -93,7 +97,7 @@
 
 `SyncEngine.LaunchLazer` 透過 `ProcessStartInfo`（`UseShellExecute = false`，逐項加入 `ArgumentList`）啟動 `LazerExe`：
 
-- 若 `importFiles` 為空，直接以 `UseShellExecute = true` 啟動 `osu!lazer`。
+- 若 `importFiles` 為空，直接啟動 `osu!lazer`。Windows 使用 `UseShellExecute = true`。Linux 透過 `util-linux` 的 `setsid` 啟動兩款遊戲及各匯入批次，避免關閉終端機時一併結束遊戲。
 - 若有待匯入檔案，先依新打包 `.osz` 與其相依 `.osr` 組成原子匯入群組，再經 `SyncEngine.BuildCliBatchesFromGroups(groups, MaxLazerCliBatchFiles, maxChars: 16000)` 分批：
   - 單批檔數上限：預設 `40`（`MaxLazerCliBatchFiles`）。
   - 單批命令列字元上限：`16,000`（每檔以 `path.Length + 3` 估算，低於 Windows `CreateProcess` 32,767 字元上限）。
@@ -144,7 +148,7 @@
 | `--launch lazer` | 執行同步、打包 `.osz` 並透過 CLI 分批啟動／匯入 `osu!lazer`（單一執行檔以精簡進度視窗執行） | 是 |
 | `--test-realm-write-copy` | 複製 `client.realm` 至系統暫存檔測試動態收藏夾寫入（若雙邊收藏夾已一致則自動執行合成探針寫入），驗證前後 `SchemaVersion`（不得為 `null`）、`BeatmapSet`、`Score` 數量與寫入回讀一致後清理暫存檔 | 否 |
 | `--reset-sent-replays` | 清空 `SyncState` 重播送出紀錄並存檔（可單獨執行，或搭配 `--launch` / `--sync` / `--dry-run` / `--test-realm-write-copy` 組合使用） | 僅更新 `StateFile` |
-| `--config <path>` | 指定自訂 `config.json` 路徑（預設為執行檔所在目錄的 `config.json`） | — |
+| `--config <path>` | 指定自訂 `config.json` 路徑。Windows 預設在執行檔旁，Linux 預設在 `$XDG_CONFIG_HOME/OsuDualSync/` | — |
 | `--help` / `-h` / `/?` | 顯示用法說明 | 否 |
 
 **參數驗證與退出碼**（CLI 與單一整合執行檔一致）：
@@ -153,11 +157,23 @@
 
 ### 6.2 設定檔（`config.json`）
 
-首次啟動若檔案不存在會自動建立；若既有 `config.json` 損毀，會保留 `config.json.corrupt` 副本、發出警告並回退至預設偵測設定。`RefreshDetectedPaths()` 會執行跨機器自動偵測：
+首次啟動互動選單會自動建立設定檔。若既有 `config.json` 損毀，會保留 `config.json.corrupt` 副本、發出警告並回退至預設偵測設定。Windows 版的預覽與副本驗證沿用相同規則。Linux CLI 單獨使用 `--dry-run` 或 `--test-realm-write-copy` 時不建立設定檔，遇到損毀的設定或狀態檔會報錯退出，不建立副本。
+
+#### Linux
+
+- `XDG_CONFIG_HOME` 與 `XDG_DATA_HOME` 預設分別為 `~/.config`、`~/.local/share`。下列資料路徑以 `XDG_DATA_HOME` 為基準。
+- `StableDir` 優先保留有效設定，再讀取 osu-winello 的 `osuconfig/osupath`，預設為 `osu-wine/osu!`。
+- `LazerDataDir` 已含 `client.realm` 時保留原設定，否則檢查 `osu/storage.ini` 的 `FullPath`，預設為 `osu/`。
+- `StableExe` 和 `LazerExe` 分別搜尋 `PATH` 及 `~/.local/bin` 中的 `osu-wine` 和 `osu-lazer`。自訂時請填 Linux 執行檔絕對路徑，Stable 啟動器須使用對應的 Wine 環境，Lazer 啟動器須完整轉交參數。要求啟動時會在同步前檢查啟動器。
+- 預設備份、暫存與狀態檔位於 `OsuDualSync/`。自訂 Lazer 資料目錄時沿用其上層目錄作為工作目錄。
+
+#### Windows
 - `StableDir`：若尚未設定或無效，依序讀取 Windows 登錄檔（`HKCU\Software\Classes\osu\shell\open\command`、`HKCR\osu\shell\open\command`）並回退檢查 `%LOCALAPPDATA%\osu!` 等常見位置。
 - `LazerDataDir`：僅在尚未設定或該目錄缺少 `client.realm` 時，才自動讀取 `%APPDATA%\osu\storage.ini` 的 `FullPath`（保留使用者明確指定的有效目錄）；未設定時回退至 `%APPDATA%\osu`。
 - `LazerExe`：自動檢查 `%LOCALAPPDATA%\osulazer\current\osu!.exe` 與 `%LOCALAPPDATA%\osulazer\osu!.exe`。
 - `BackupDir` / `StagingDir` / `StateFile`：若自訂 `LazerDataDir` 不在 `%APPDATA%\osu`，預設放於其上層目錄（與 Lazer 同磁碟區）；否則放於 `%LOCALAPPDATA%\OsuDualSync\`。
+
+#### 共用欄位（路徑預設值以 Windows 為例）
 
 | 欄位 | 型別 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
@@ -193,9 +209,10 @@
 
 ## 7. 安全機制與驗證要求
 
-1. **程序鎖定保護**：執行任何非 Dry-Run 寫入前呼叫 `SyncEngine.IsOsuRunning(cfg)`，透過 `Process.GetProcessesByName` 檢查 `osu!` 與設定檔中 `StableExe` / `LazerExe` 對應的執行檔名稱（並確保釋放原生 `Process` Handle），任一符合即中止並拋出例外。
+1. **程序鎖定保護**。同步寫入前呼叫 `SyncEngine.IsOsuRunning(cfg)`，透過 `Process.GetProcessesByName` 檢查 `osu!` 與設定的兩個啟動器名稱，任一符合即中止。Linux 另檢查 Wine 的 `osu!.exe`、`osu.AppImage`、`osu-wine` 和 `osu-lazer`，並保留自訂啟動器的完整檔名供比對。
 2. **自動備份與輪替**：寫入 `collection.db` 或 `client.realm` 前，僅於至少存在一個待備份檔案時建立 `BackupDir\yyyyMMdd_HHmmss_fff\` 槽位備份實際將被修改的資料庫（避免空備份擠掉歷史真實備份），並依時間倒序僅保留最新 `MaxBackupsToKeep` 份。
 3. **副本驗證**：任何涉及 `client.realm` 讀寫或套件升級的變更，皆須通過 `--test-realm-write-copy`（共用 `SyncEngine.RunRealmWriteCopyVerification`），確保寫入前後 `SchemaVersion`、`BeatmapSet` 數與 `Score` 數一致。
+4. **同步互斥鎖**。Linux 使用 `realpath(3)` 解析 Stable 與 Lazer 目錄（含上層符號連結），依區分大小寫的實體路徑組合產生鎖名。相同目錄組合的多個別名共用同一把鎖。Windows 沿用原有的路徑正規化與 `Local\` 鎖名。
 
 ---
 
